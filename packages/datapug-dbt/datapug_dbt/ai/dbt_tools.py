@@ -5,12 +5,20 @@ import asyncio
 from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+import difflib
+from functools import lru_cache
+import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import threading
 from time import monotonic
 from typing import Any
+
+import yaml
 
 from datapug.ai.omp_rpc import HostToolSpec
 from datapug.fs import ProjectError as DbtError
@@ -18,11 +26,13 @@ from datapug.sql import SchemaContext, line_column
 
 from datapug_dbt.dbt import DbtProject
 from datapug_dbt.dbt_analysis import analyze_file
+from datapug_dbt.dbt_column_rename import plan_column_rename
 from datapug_dbt.dbt_files import DbtFiles
 from datapug_dbt.dbt_index import DbtIndex, DbtResource
 from datapug_dbt.dbt_jinja import render_template
 from datapug_dbt.dbt_profiles import DbtTarget, DbtTargetSettings
 from datapug_dbt.dbt_references import find_references
+from datapug_dbt.dbt_rename import plan_rename
 from datapug_dbt.dbt_run import (
     DbtRun,
     DbtRunResult,
@@ -42,13 +52,17 @@ DBT_HOST_TOOLS: tuple[str, ...] = (
     "dbt_impact",
     "dbt_compile_sql",
     "dbt_find_references",
+    "dbt_project_health",
+    "dbt_investigate_failure",
+    "dbt_plan_rename",
     "dbt_run_command",
     "dbt_recent_runs",
 )
 
-_MAX_CONTEXT_BYTES = 7_000
+_MAX_CONTEXT_BYTES = 9_500
 _MAX_TOOL_NODES = 80
 _MAX_OUTPUT_LINES = 60
+_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z0-9_./-]{2,120})")
 _WRITE_DBT_COMMANDS = frozenset({"run", "build", "seed", "snapshot"})
 _ALLOWED_DBT_COMMANDS = frozenset({
     "compile", "run", "build", "test", "seed", "snapshot", "show", "ls", "parse", "debug",
@@ -71,7 +85,7 @@ class DbtToolContext:
     drafts_getter: Callable[[str], dict[str, str]] | None = None
     diff_manager_getter: Callable[[str], Any] | None = None
     runs_getter: Callable[[], Any] | None = None
-    on_run_completed: Callable[[DbtRun, DbtRunResult], None] | None = None
+    on_run_completed: Callable[..., None] | None = None
 
 
 def dbt_host_tool_specs(*, allow_dbt_exec: bool = True) -> list[HostToolSpec]:
@@ -164,6 +178,48 @@ def dbt_host_tool_specs(*, allow_dbt_exec: bool = True) -> list[HostToolSpec]:
                 },
             },
         ),
+        HostToolSpec(
+            "dbt_project_health",
+            "Run a fast 1-call offline health audit across the entire dbt project: broken refs/sources, "
+            "models missing schema YAML or unique/not_null key tests, documentation coverage %, "
+            "join fanout risks across models, leaf/unexposed models, and index warnings.",
+            {
+                "type": "object",
+                "properties": {
+                    "max_models_scan": {"type": "integer", "minimum": 1, "maximum": 120},
+                    "include_fanout_scan": {"type": "boolean"},
+                },
+            },
+        ),
+        HostToolSpec(
+            "dbt_investigate_failure",
+            "Investigate a failed dbt test or model in 1 call: gathers the failed node's reason, compiled SQL, "
+            "upstream parent models & tests, live offline SQL diagnostics and join fanout risks on both the "
+            "failing resource and its direct upstream models, plus a concrete diagnostic action plan.",
+            {
+                "type": "object",
+                "properties": {
+                    "unique_id": {"type": "string"},
+                    "model": {"type": "string"},
+                },
+            },
+        ),
+        HostToolSpec(
+            "dbt_plan_rename",
+            "Preview a graph- and AST-verified rename of a dbt model (`kind='model'`) or an authored output "
+            "column (`kind='column'`) across SQL models, tests, YAML schema/properties, exposures, and selectors "
+            "without writing files. Refuses ambiguous or dynamic bindings cleanly.",
+            {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["model", "column"]},
+                    "path": {"type": "string"},
+                    "new_name": {"type": "string"},
+                    "column_name": {"type": "string"},
+                },
+                "required": ["kind", "path", "new_name"],
+            },
+        ),
     ]
     if allow_dbt_exec:
         specs.append(
@@ -199,27 +255,122 @@ def _norm_path(path: str) -> str:
     return path.replace("\\", "/").lstrip("./").strip()
 
 
+def _read_live_text(ctx: DbtToolContext, index: DbtIndex, path: str) -> str:
+    """Read live open editor draft when available, falling back to project disk."""
+    norm = _norm_path(path)
+    if ctx.drafts_getter is not None:
+        try:
+            drafts = ctx.drafts_getter(ctx.home) or {}
+        except Exception:
+            drafts = {}
+        if norm in drafts:
+            return drafts[norm]
+        for k, v in drafts.items():
+            if _norm_path(k) == norm:
+                return v
+    return index.read(norm)
+
+
+_INDEX_CACHE_LOCK = threading.Lock()
+_INDEX_CACHE: dict[tuple[Any, ...], tuple[float, DbtIndex]] = {}
+_INDEX_CACHE_MAX = 8
+_INDEX_CACHE_TTL_S = 8.0
+
+_ANALYSIS_CACHE_LOCK = threading.Lock()
+_ANALYSIS_CACHE: dict[tuple[Any, ...], Any] = {}
+_ANALYSIS_CACHE_MAX = 256
+
+
+@lru_cache(maxsize=256)
+def _resolved_root_str(path: str) -> str:
+    if not path:
+        return ""
+    try:
+        return str(Path(path).expanduser().resolve()).casefold()
+    except OSError:
+        return path.replace("\\", "/").casefold()
+
+
+def _dir_mtime_stamp(root: Path) -> tuple[int, ...]:
+    """Cheap O(dirs) stat signature to detect file edits/additions under a dbt project."""
+    stamps: list[int] = []
+    for rel in ("dbt_project.yml", "models", "macros", "tests", "seeds", "snapshots"):
+        try:
+            st = (root / rel).stat()
+            stamps.append(st.st_mtime_ns)
+        except OSError:
+            stamps.append(0)
+    return tuple(stamps)
+
+
+def _cached_analyze_file(
+    index: DbtIndex, path: str, text: str, dialect: str, schema: SchemaContext,
+) -> Any:
+    text_hash = hashlib.blake2b(text.encode("utf-8", errors="replace"), digest_size=16).digest()
+    key = (id(index), id(schema), dialect, path, text_hash)
+    with _ANALYSIS_CACHE_LOCK:
+        hit = _ANALYSIS_CACHE.get(key)
+        if hit is not None:
+            return hit
+    result = analyze_file(index, path, text, dialect, schema)
+    with _ANALYSIS_CACHE_LOCK:
+        if len(_ANALYSIS_CACHE) >= _ANALYSIS_CACHE_MAX:
+            _ANALYSIS_CACHE.pop(next(iter(_ANALYSIS_CACHE)))
+        _ANALYSIS_CACHE[key] = result
+    return result
+
+
 def _load_index(ctx: DbtToolContext) -> DbtIndex:
     if ctx.cached_index_getter is not None:
         cached = ctx.cached_index_getter()
         if cached is not None and _same_root(str(cached.project.root), ctx.home):
             return cached
     drafts = ctx.drafts_getter(ctx.home) if ctx.drafts_getter is not None else {}
-    return DbtIndex(
+    resolved = _resolved_root_str(ctx.home)
+    root_path = Path(ctx.home).expanduser()
+    drafts_sig = tuple(sorted((k, len(v), hash(v)) for k, v in drafts.items())) if drafts else ()
+    target_sig = (
+        (ctx.target_settings.profiles_path, ctx.target_settings.override)
+        if ctx.target_settings is not None
+        else ("", "")
+    )
+    dir_stamp = _dir_mtime_stamp(root_path)
+    cache_key = (resolved, ctx.dialect, target_sig, drafts_sig, dir_stamp)
+    now = monotonic()
+    with _INDEX_CACHE_LOCK:
+        entry = _INDEX_CACHE.get(cache_key)
+        if entry is not None and (now - entry[0]) <= _INDEX_CACHE_TTL_S:
+            return entry[1]
+    built = DbtIndex(
         DbtFiles(ctx.home),
         drafts,
         dialect=ctx.dialect,
         target_settings=ctx.target_settings,
     )
+    with _INDEX_CACHE_LOCK:
+        if len(_INDEX_CACHE) >= _INDEX_CACHE_MAX:
+            _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)))
+        _INDEX_CACHE[cache_key] = (now, built)
+    return built
+
+
+def _get_cached_index_only(home: str, dialect: str = "postgres") -> DbtIndex | None:
+    """Return an already-built cached DbtIndex if fresh, without doing disk I/O."""
+    resolved = _resolved_root_str(home)
+    if not resolved:
+        return None
+    now = monotonic()
+    with _INDEX_CACHE_LOCK:
+        for (c_root, c_dialect, *_), (ts, idx) in _INDEX_CACHE.items():
+            if c_root == resolved and c_dialect == dialect and (now - ts) <= _INDEX_CACHE_TTL_S * 4:
+                return idx
+    return None
 
 
 def _same_root(a: str, b: str) -> bool:
     if not a or not b:
         return False
-    try:
-        return Path(a).expanduser().resolve() == Path(b).expanduser().resolve()
-    except OSError:
-        return a.casefold() == b.casefold()
+    return _resolved_root_str(a) == _resolved_root_str(b)
 
 
 def _resolve_resource(index: DbtIndex, query: str) -> DbtResource | None:
@@ -421,12 +572,12 @@ def _tool_analyze_model(ctx: DbtToolContext, args: dict[str, Any]) -> dict[str, 
         if not Path(path).suffix and (res := _resolve_resource(index, path)) is not None and res.path:
             path = res.path
         try:
-            text = index.read(path)
+            text = _read_live_text(ctx, index, path)
         except DbtError as exc:
             return {"error": str(exc)}
 
     schema = ctx.session.schema_for(ctx.source.id) if ctx.session.ai_allow_schema_refreshes else SchemaContext()
-    analysis = analyze_file(index, path, text, ctx.dialect, schema)
+    analysis = _cached_analyze_file(index, path, text, ctx.dialect, schema)
 
     diags = []
     for d in analysis.diagnostics[:40]:
@@ -662,15 +813,15 @@ def _tool_compile_sql(ctx: DbtToolContext, args: dict[str, Any]) -> dict[str, An
     if isinstance(sql_arg, str) and sql_arg.strip():
         doc = sql_arg
     elif path:
+        index = _load_index(ctx)
         if not Path(path).suffix:
-            index = _load_index(ctx)
             res = _resolve_resource(index, path)
             if res is not None and res.path:
                 path = res.path
-        doc = project_files.read(path).text
+        doc = _read_live_text(ctx, index, path)
     elif ctx.active_file:
         path = _norm_path(ctx.active_file)
-        doc = project_files.read(path).text
+        doc = _read_live_text(ctx, _load_index(ctx), path)
     else:
         return {"error": "Provide `path` or inline `sql` to compile."}
 
@@ -754,7 +905,7 @@ def _tool_find_references(ctx: DbtToolContext, args: dict[str, Any]) -> dict[str
     if not path:
         return {"error": "Provide `resource` or `path` (with optional `line` and `column`)."}
     try:
-        text = index.read(path)
+        text = _read_live_text(ctx, index, path)
     except DbtError as exc:
         return {"error": str(exc)}
     offset = 0
@@ -765,7 +916,7 @@ def _tool_find_references(ctx: DbtToolContext, args: dict[str, Any]) -> dict[str
         if target_line <= len(lines):
             offset = sum(len(l) for l in lines[: target_line - 1]) + min(target_col - 1, len(lines[target_line - 1]))
     schema = ctx.session.schema_for(ctx.source.id) if ctx.session.ai_allow_schema_refreshes else SchemaContext()
-    analysis = analyze_file(index, path, text, ctx.dialect, schema)
+    analysis = _cached_analyze_file(index, path, text, ctx.dialect, schema)
     refs = find_references(index, path, text, offset, analysis, schema)
     return {
         "symbol": refs.label,
@@ -949,7 +1100,11 @@ async def _tool_run_command(ctx: DbtToolContext, args: dict[str, Any]) -> dict[s
 
     if ctx.on_run_completed is not None:
         try:
-            ctx.on_run_completed(plan, result)
+            params = inspect.signature(ctx.on_run_completed).parameters
+            if len(params) >= 3:
+                ctx.on_run_completed(plan, result, tuple(lines))
+            else:
+                ctx.on_run_completed(plan, result)
         except Exception:
             pass
 
@@ -1014,6 +1169,327 @@ async def _tool_run_command(ctx: DbtToolContext, args: dict[str, Any]) -> dict[s
     return payload
 
 
+def _tool_project_health(ctx: DbtToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    index = _load_index(ctx)
+    max_scan = max(1, min(120, int(args.get("max_models_scan") or 50)))
+    include_fanout = bool(args.get("include_fanout_scan", True))
+    schema = ctx.session.schema_for(ctx.source.id) if ctx.session.ai_allow_schema_refreshes else SchemaContext()
+
+    models = sorted((r for r in index.resources.values() if r.kind == "model"), key=lambda r: r.path or r.name)
+    broken_refs: list[dict[str, Any]] = []
+    untested_models: list[dict[str, Any]] = []
+    missing_key_tests: list[dict[str, Any]] = []
+    missing_yaml: list[str] = []
+    undocumented_models: list[str] = []
+    leaf_models: list[str] = []
+    fanout_risks: list[dict[str, Any]] = []
+    sql_diagnostics: list[dict[str, Any]] = []
+
+    # Read model descriptions from referenced properties YAML files (fast, bounded).
+    yaml_model_docs: dict[str, bool] = {}
+    for prop_path in sorted({r.properties_path for r in models if r.properties_path}):
+        try:
+            doc = yaml.safe_load(_read_live_text(ctx, index, prop_path))
+        except Exception:
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("models"), list):
+            for entry in doc["models"]:
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                    desc = entry.get("description")
+                    yaml_model_docs[entry["name"]] = bool(isinstance(desc, str) and desc.strip())
+
+    documented_models = 0
+    total_declared_cols = 0
+    documented_cols = 0
+
+    for res in models:
+        unres = index.unresolved.get(res.key, ())
+        for c in unres[:5]:
+            broken_refs.append({
+                "model": res.name,
+                "path": res.path,
+                "call": c.kind,
+                "args": list(c.args),
+                "dynamic": c.dynamic,
+            })
+        if not res.properties_path:
+            missing_yaml.append(res.name)
+        tests = index.tests.get(res.key, ())
+        test_types = {t.type.lower() for t in tests}
+        if not tests:
+            untested_models.append({"model": res.name, "path": res.path, "downstream": len(index.downstream.get(res.key, ()))})
+        elif not ({"unique", "not_null"} <= test_types):
+            missing_key_tests.append({
+                "model": res.name,
+                "path": res.path,
+                "existing_tests": sorted(test_types),
+            })
+        if yaml_model_docs.get(res.name, False):
+            documented_models += 1
+        else:
+            undocumented_models.append(res.name)
+        for col in res.columns:
+            total_declared_cols += 1
+            if col.doc and col.doc.strip():
+                documented_cols += 1
+        if not index.downstream.get(res.key, ()):
+            leaf_models.append(res.name)
+
+    scanned_models = 0
+    if include_fanout:
+        for res in models[:max_scan]:
+            if not res.path or not res.path.lower().endswith(".sql"):
+                continue
+            try:
+                text = _read_live_text(ctx, index, res.path)
+            except DbtError:
+                continue
+            scanned_models += 1
+            analysis = _cached_analyze_file(index, res.path, text, ctx.dialect, schema)
+            for inf in analysis.row_influences:
+                if inf.fanout_risk:
+                    fanout_risks.append({
+                        "model": res.name,
+                        "path": res.path,
+                        "relation": inf.relation,
+                        "detail": inf.detail,
+                    })
+            for d in analysis.diagnostics[:3]:
+                if d.severity in {"error", "warning"}:
+                    sql_diagnostics.append({
+                        "model": res.name,
+                        "path": res.path,
+                        "severity": d.severity,
+                        "message": d.message,
+                    })
+
+    model_count = len(models)
+    return {
+        "project": index.package,
+        "summary": {
+            "models": model_count,
+            "sources": sum(1 for r in index.resources.values() if r.kind == "source"),
+            "macros": len(index.macros),
+            "models_scanned_for_sql": scanned_models,
+            "model_doc_coverage_pct": round(100.0 * documented_models / model_count, 1) if model_count else 100.0,
+            "column_doc_coverage_pct": round(100.0 * documented_cols / total_declared_cols, 1) if total_declared_cols else 100.0,
+            "untested_model_count": len(untested_models),
+            "broken_ref_count": len(broken_refs),
+            "fanout_risk_count": len(fanout_risks),
+            "sql_diagnostic_count": len(sql_diagnostics),
+        },
+        "broken_refs": broken_refs[:25],
+        "fanout_risks": fanout_risks[:25],
+        "sql_diagnostics": sql_diagnostics[:25],
+        "untested_models": sorted(untested_models, key=lambda x: -x["downstream"])[:25],
+        "missing_key_tests": missing_key_tests[:25],
+        "missing_yaml": missing_yaml[:25],
+        "undocumented_models": undocumented_models[:25],
+        "leaf_models": leaf_models[:25],
+        "index_warnings": [n.label for n in index.warning_notes[:10]],
+    }
+
+
+def _tool_investigate_failure(ctx: DbtToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    index = _load_index(ctx)
+    schema = ctx.session.schema_for(ctx.source.id) if ctx.session.ai_allow_schema_refreshes else SchemaContext()
+    wanted_uid = str(args.get("unique_id") or "").strip()
+    wanted_model = str(args.get("model") or "").strip()
+
+    runs = ctx.runs_getter() if ctx.runs_getter is not None else None
+    records = [r for r in getattr(runs, "records", ()) if getattr(r, "kind", "dbt") == "dbt"]
+
+    selected_rec = None
+    selected_node = None
+    for rec in records:
+        for node in rec.nodes.values():
+            if not is_failed_node_status(node.status):
+                continue
+            if wanted_uid and node.unique_id != wanted_uid:
+                continue
+            if wanted_model and wanted_model.casefold() not in node.unique_id.casefold() and wanted_model.casefold() not in (node.path or "").casefold():
+                continue
+            selected_rec = rec
+            selected_node = node
+            break
+        if selected_node is not None:
+            break
+
+    if selected_node is None or selected_rec is None:
+        # Even without a failed run record, analyze the specified or active model for static root causes.
+        target_q = wanted_model or ctx.active_file
+        res = _resolve_resource(index, target_q) if target_q else None
+        if res is None:
+            return {
+                "found_failed_run": False,
+                "note": "No matching failed dbt run found in Runs history. Run `dbt_run_command(command='test')` or pass `model` to inspect static diagnostics.",
+            }
+        analysis = _tool_analyze_model(ctx, {"path": res.path}) if res.path else {}
+        return {
+            "found_failed_run": False,
+            "note": "No failed run record found in Runs history; returning offline static analysis & upstream graph.",
+            "model": _resource_summary(index, res),
+            "analysis": analysis,
+            "upstream": _bfs_neighbors(index, res.key, index.upstream, depth=2, limit=20),
+        }
+
+    compiled_sql = ""
+    error_detail = ""
+    if selected_rec.artifact_dir and selected_rec.invocation_id:
+        try:
+            compiled_sql, error_detail = read_run_artifact_details(
+                selected_rec.project, selected_rec.artifact_dir, selected_rec.invocation_id, selected_node.unique_id,
+            )
+        except Exception:
+            pass
+
+    # Identify the primary model(s) associated with this failed node
+    candidate_models: list[DbtResource] = []
+    if selected_node.unique_id in index.resources:
+        res = index.resources[selected_node.unique_id]
+        if res.kind == "model":
+            candidate_models.append(res)
+        for up_key in index.upstream.get(res.key, ()):
+            up = index.resources.get(up_key)
+            if up is not None and up.kind == "model":
+                candidate_models.append(up)
+    if not candidate_models:
+        # Match by test path or resource name substring
+        for res in index.resources.values():
+            if res.kind == "model" and (
+                (selected_node.path and res.properties_path == selected_node.path and res.name in selected_node.unique_id)
+                or (res.path and res.path == selected_node.path)
+                or (res.name and f"_{res.name}_" in f"_{selected_node.unique_id}_")
+            ):
+                candidate_models.append(res)
+
+    inspected_models: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for res in candidate_models[:4]:
+        if res.key in seen_keys:
+            continue
+        seen_keys.add(res.key)
+        entry: dict[str, Any] = {
+            **_resource_summary(index, res),
+            "upstream": [
+                {"name": index.resources[k].name, "kind": index.resources[k].kind, "path": index.resources[k].path}
+                for k in index.upstream.get(res.key, ())[:12]
+                if k in index.resources
+            ],
+        }
+        if res.path and res.path.lower().endswith(".sql"):
+            try:
+                text = _read_live_text(ctx, index, res.path)
+                analysis = _cached_analyze_file(index, res.path, text, ctx.dialect, schema)
+                entry["diagnostics"] = [
+                    {"line": line_column(text, d.start)[0], "severity": d.severity, "message": d.message}
+                    for d in analysis.diagnostics[:12]
+                ]
+                entry["fanout_risks"] = [
+                    {"relation": inf.relation, "detail": inf.detail}
+                    for inf in analysis.row_influences
+                    if inf.fanout_risk
+                ][:8]
+            except DbtError:
+                pass
+        inspected_models.append(entry)
+
+    next_steps = [
+        "Inspect the failing compiled SQL and upstream model joins/filters above — fix the upstream data/SQL root cause rather than weakening the test.",
+    ]
+    if compiled_sql and ctx.session.ai_allow_sql_execution:
+        next_steps.append("Run a bounded read-only `test_query` against the failing compiled SQL (or an upstream CTE) to inspect exact failing keys.")
+    if candidate_models:
+        next_steps.append(f"After editing, verify with `dbt_run_command(command='build', select='{candidate_models[0].name}')`.")
+
+    return {
+        "found_failed_run": True,
+        "run": {
+            "run_id": selected_rec.id,
+            "label": selected_rec.label,
+            "target": selected_rec.target,
+            "status": selected_rec.status,
+        },
+        "failure": {
+            "unique_id": selected_node.unique_id,
+            "status": selected_node.status,
+            "path": selected_node.path,
+            "line": selected_node.row + 1 if selected_node.row is not None and selected_node.row >= 0 else None,
+            "reason": selected_node.reason[:800],
+            "error_detail": error_detail[:2000] if error_detail and error_detail != selected_node.reason else "",
+            "compiled_sql": compiled_sql[:6000],
+        },
+        "related_models": inspected_models,
+        "next_steps": next_steps,
+    }
+
+
+def _tool_plan_rename(ctx: DbtToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    kind = str(args.get("kind") or "").strip().lower()
+    path = _norm_path(str(args.get("path") or ""))
+    new_name = str(args.get("new_name") or "").strip()
+    column_name = str(args.get("column_name") or "").strip()
+    if kind not in {"model", "column"}:
+        return {"ok": False, "error": "Specify `kind` as 'model' or 'column'."}
+    if not path or not new_name:
+        return {"ok": False, "error": "Provide `path` and `new_name`."}
+
+    index = _load_index(ctx)
+    if not Path(path).suffix and (res := _resolve_resource(index, path)) is not None and res.path:
+        path = res.path
+
+    project = DbtFiles(ctx.home)
+    try:
+        if kind == "model":
+            plan = plan_rename(project, path, new_name)
+        else:
+            if not column_name:
+                return {"ok": False, "error": "Provide `column_name` when `kind='column'`."}
+            plan = plan_column_rename(
+                project,
+                path,
+                None,
+                new_name,
+                dialect=ctx.dialect,
+                column_name=column_name,
+            )
+    except DbtError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    edits_out = []
+    for edit in plan.edits[:40]:
+        diff_lines = list(
+            difflib.unified_diff(
+                edit.before.text.splitlines(),
+                edit.text.splitlines(),
+                fromfile=edit.path,
+                tofile=edit.destination,
+                n=2,
+                lineterm="",
+            )
+        )
+        edits_out.append({
+            "path": edit.path,
+            "destination": edit.destination,
+            "renamed_file": edit.path != edit.destination,
+            "diff": "\n".join(diff_lines[:60]),
+            "diff_truncated": len(diff_lines) > 60,
+        })
+
+    return {
+        "ok": True,
+        "kind": kind,
+        "old_name": plan.old_name,
+        "new_name": plan.new_name,
+        "old_path": plan.old_path,
+        "new_path": plan.new_path,
+        "affected_file_count": len(plan.edits),
+        "edits": edits_out,
+        "edits_truncated": len(plan.edits) > 40,
+        "note": "Preview only — no files were written. Apply these verified edits (and move the renamed file if kind='model') cleanly.",
+    }
+
+
 async def execute_dbt_host_tool(ctx: DbtToolContext, name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Execute one dbt extension host tool cleanly."""
     if not ctx.home:
@@ -1028,6 +1504,12 @@ async def execute_dbt_host_tool(ctx: DbtToolContext, name: str, args: dict[str, 
         return await asyncio.to_thread(_tool_compile_sql, ctx, args)
     if name == "dbt_find_references":
         return await asyncio.to_thread(_tool_find_references, ctx, args)
+    if name == "dbt_project_health":
+        return await asyncio.to_thread(_tool_project_health, ctx, args)
+    if name == "dbt_investigate_failure":
+        return await asyncio.to_thread(_tool_investigate_failure, ctx, args)
+    if name == "dbt_plan_rename":
+        return await asyncio.to_thread(_tool_plan_rename, ctx, args)
     if name == "dbt_recent_runs":
         return _tool_recent_runs(ctx, args)
     if name == "dbt_run_command":
@@ -1035,10 +1517,156 @@ async def execute_dbt_host_tool(ctx: DbtToolContext, name: str, args: dict[str, 
     return {"error": f"Unknown dbt host tool: {name}"}
 
 
+def extract_dbt_mentions(prompt: str) -> list[str]:
+    """Extract unique @resource / @path tokens referenced by the user in a prompt."""
+    seen: list[str] = []
+    for match in _MENTION_RE.finditer(prompt or ""):
+        token = match.group(1).rstrip(".,;:?!)")
+        if token and token not in seen:
+            seen.append(token)
+        if len(seen) >= 8:
+            break
+    return seen
+
+
+def list_dbt_mention_candidates(
+    home: str,
+    *,
+    query: str = "",
+    dialect: str = "postgres",
+    cached_index: DbtIndex | None = None,
+    allow_disk: bool = True,
+    limit: int = 12,
+) -> list[tuple[str, str, str]]:
+    """Return ``(insert_token, label, detail)`` candidates for the composer ``@`` mention popup."""
+    if not home:
+        return []
+    index = cached_index
+    if index is None or not _same_root(str(index.project.root), home):
+        index = _get_cached_index_only(home, dialect=dialect)
+    if index is None:
+        if not allow_disk:
+            return []
+        try:
+            index = DbtIndex(DbtFiles(home), {}, dialect=dialect)
+            with _INDEX_CACHE_LOCK:
+                if len(_INDEX_CACHE) >= _INDEX_CACHE_MAX:
+                    _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)))
+                _INDEX_CACHE[(_resolved_root_str(home), dialect, ("", ""), (), _dir_mtime_stamp(Path(home).expanduser()))] = (
+                    monotonic(),
+                    index,
+                )
+        except Exception:
+            return []
+    q = query.strip().casefold()
+    ranked: list[tuple[int, str, str, str]] = []
+    kind_order = {"model": 0, "source": 1, "macro": 2, "seed": 3, "snapshot": 4, "test": 5, "exposure": 6}
+    for res in index.resources.values():
+        token = f"{res.source}.{res.name}" if res.kind == "source" and res.source else res.name
+        if not token:
+            continue
+        hay = f"{token} {res.path} {res.kind}".casefold()
+        if q and q not in hay:
+            continue
+        score = (0 if token.casefold().startswith(q) else 1) * 10 + kind_order.get(res.kind, 8)
+        ranked.append((score, token, f"@{token}", f"{res.kind} · {res.path or res.relation}"))
+    for macro in index.macros:
+        token = macro.name
+        hay = f"{token} {macro.path} macro".casefold()
+        if q and q not in hay:
+            continue
+        score = (0 if token.casefold().startswith(q) else 1) * 10 + 2
+        ranked.append((score, token, f"@{token}", f"macro · {macro.path}"))
+    ranked.sort(key=lambda item: (item[0], item[1].casefold()))
+    seen: set[str] = set()
+    out: list[tuple[str, str, str]] = []
+    for _, token, label, detail in ranked:
+        if token.casefold() in seen:
+            continue
+        seen.add(token.casefold())
+        out.append((token, label, detail))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def build_dbt_status_summary(
+    home: str,
+    *,
+    active_file: str = "",
+    dialect: str = "postgres",
+    cached_index: DbtIndex | None = None,
+    active_analysis: Any = None,
+    runs: Any = None,
+) -> dict[str, Any]:
+    """Return compact instant live dbt badges for the AI panel context strip."""
+    if not home:
+        return {}
+    summary: dict[str, Any] = {}
+    index = cached_index
+    if index is not None and _same_root(str(index.project.root), home):
+        summary["project"] = index.package
+        if active_file:
+            norm = _norm_path(active_file)
+            own = index.for_path(norm)
+            if own:
+                res = next((r for r in own if r.kind in {"model", "seed", "snapshot", "test", "analysis"}), own[0])
+                summary["resource"] = res.name
+                summary["upstream"] = len(index.upstream.get(res.key, ()))
+                summary["downstream"] = len(index.downstream.get(res.key, ()))
+                summary["tests"] = len(index.tests.get(res.key, ()))
+    if active_analysis is not None:
+        diags = getattr(active_analysis, "diagnostics", ())
+        summary["diagnostics"] = len(diags)
+        fanouts = sum(1 for inf in getattr(active_analysis, "row_influences", ()) if getattr(inf, "fanout_risk", False))
+        summary["fanout_risks"] = fanouts
+    if runs is not None and getattr(runs, "records", ()):
+        latest = next((r for r in runs.records if getattr(r, "kind", "dbt") == "dbt"), None)
+        if latest is not None:
+            failed = sum(1 for n in latest.nodes.values() if is_failed_node_status(n.status))
+            summary["latest_run_status"] = latest.status
+            summary["failed_nodes"] = failed
+    return summary
+
+
+def recommended_dbt_build_select(
+    home: str,
+    paths: tuple[str, ...],
+    *,
+    dialect: str = "postgres",
+    cached_index: DbtIndex | None = None,
+) -> str:
+    """Compute a clean `dbt build --select ...` expression covering the given modified project files."""
+    if not home or not paths:
+        return ""
+    index = cached_index
+    if index is None or not _same_root(str(index.project.root), home):
+        try:
+            index = DbtIndex(DbtFiles(home), {}, dialect=dialect)
+        except Exception:
+            return ""
+    selectors: list[str] = []
+    for raw in paths:
+        norm = _norm_path(raw)
+        own = index.for_path(norm)
+        if own:
+            for res in own:
+                if res.kind in {"model", "seed", "snapshot"} and res.name:
+                    token = f"{res.name}+"
+                    if token not in selectors:
+                        selectors.append(token)
+        elif norm.startswith("models/") and norm.endswith(".sql"):
+            token = f"{Path(norm).stem}+"
+            if token not in selectors:
+                selectors.append(token)
+    return " ".join(selectors[:12])
+
+
 def build_dbt_turn_context(
     ctx: DbtToolContext,
     *,
     active_analysis: Any = None,
+    prompt: str = "",
 ) -> dict[str, Any]:
     """Build a compact, instant Turn-1 dbt workspace snapshot for <datapug-context>."""
     if not ctx.home:
@@ -1136,9 +1764,41 @@ def build_dbt_turn_context(
     elif models:
         out["models_note"] = f"{len(models)} models indexed — call dbt_project_graph to search or inspect DAG neighborhoods."
 
+    # Resolve explicit @model / @source / @file mentions in the prompt into Turn-1 context!
+    mentions = extract_dbt_mentions(prompt)
+    if mentions:
+        mentioned: list[dict[str, Any]] = []
+        for token in mentions:
+            res = _resolve_resource(index, token)
+            if res is None:
+                continue
+            item: dict[str, Any] = {
+                **_resource_summary(index, res),
+                "columns": [c.name for c in res.columns[:40]],
+                "upstream": [
+                    index.resources[k].name for k in index.upstream.get(res.key, ())[:10] if k in index.resources
+                ],
+                "downstream": [
+                    index.resources[k].name for k in index.downstream.get(res.key, ())[:10] if k in index.resources
+                ],
+            }
+            if res.path and res.path != _norm_path(ctx.active_file) and res.path.lower().endswith((".sql", ".yml", ".yaml")):
+                try:
+                    snippet = _read_live_text(ctx, index, res.path)
+                    if snippet and len(snippet) <= 3_000:
+                        item["content"] = snippet
+                except DbtError:
+                    pass
+            mentioned.append(item)
+        if mentioned:
+            out["mentioned_resources"] = mentioned
+
     # Enforce strict byte budget
     if len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > _MAX_CONTEXT_BYTES:
         out.pop("models", None)
+    if len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > _MAX_CONTEXT_BYTES and "mentioned_resources" in out:
+        for item in out["mentioned_resources"]:
+            item.pop("content", None)
     return out
 
 

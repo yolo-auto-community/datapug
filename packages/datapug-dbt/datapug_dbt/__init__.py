@@ -106,10 +106,61 @@ class DbtExtension(DataPugExtension):
 
         return await execute_dbt_host_tool(ctx, name, args)
 
-    def build_dbt_turn_context(self, ctx: Any, *, active_analysis: Any = None) -> dict[str, Any]:
+    def build_dbt_turn_context(
+        self, ctx: Any, *, active_analysis: Any = None, prompt: str = "",
+    ) -> dict[str, Any]:
         from datapug_dbt.ai.dbt_tools import build_dbt_turn_context
 
-        return build_dbt_turn_context(ctx, active_analysis=active_analysis)
+        return build_dbt_turn_context(ctx, active_analysis=active_analysis, prompt=prompt)
+
+    def list_dbt_mention_candidates(
+        self,
+        home: str,
+        *,
+        query: str = "",
+        dialect: str = "postgres",
+        cached_index: Any = None,
+        allow_disk: bool = True,
+        limit: int = 12,
+    ) -> list[tuple[str, str, str]]:
+        from datapug_dbt.ai.dbt_tools import list_dbt_mention_candidates
+
+        return list_dbt_mention_candidates(
+            home, query=query, dialect=dialect, cached_index=cached_index, allow_disk=allow_disk, limit=limit,
+        )
+
+    def build_dbt_status_summary(
+        self,
+        home: str,
+        *,
+        active_file: str = "",
+        dialect: str = "postgres",
+        cached_index: Any = None,
+        active_analysis: Any = None,
+        runs: Any = None,
+    ) -> dict[str, Any]:
+        from datapug_dbt.ai.dbt_tools import build_dbt_status_summary
+
+        return build_dbt_status_summary(
+            home,
+            active_file=active_file,
+            dialect=dialect,
+            cached_index=cached_index,
+            active_analysis=active_analysis,
+            runs=runs,
+        )
+
+    def recommended_dbt_build_select(
+        self,
+        home: str,
+        paths: tuple[str, ...],
+        *,
+        dialect: str = "postgres",
+        cached_index: Any = None,
+    ) -> str:
+        from datapug_dbt.ai.dbt_tools import recommended_dbt_build_select
+
+        return recommended_dbt_build_select(home, paths, dialect=dialect, cached_index=cached_index)
 
     def build_dbt_omp_env(self, home: str, target_settings: Any = None, runtime_path: str = "") -> dict[str, str]:
         from datapug_dbt.ai.dbt_tools import build_dbt_omp_env

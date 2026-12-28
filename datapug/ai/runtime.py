@@ -35,7 +35,12 @@ from .omp_rpc import (
     write_isolated_agent_config,
 )
 from .proxy import LoopbackProviderProxy, ProxyGrant
-from .tasks import DEFAULT_TASK_ELAPSED_SECONDS, TaskEnvelope, build_append_system_prompt
+from .tasks import (
+    DEFAULT_TASK_ELAPSED_SECONDS,
+    TaskEnvelope,
+    build_append_system_prompt,
+    build_dynamic_skill_block,
+)
 
 RuntimeEventCallback = Callable[["RuntimeEvent"], None]
 UIRequestCallback = Callable[[dict[str, Any]], Awaitable[dict[str, Any] | None]]
@@ -63,6 +68,7 @@ class _ChatWorker:
     cwd: Path
     session_dir: Path
     signature: tuple[Any, ...]
+    active_skill: str = ""
     effort: str = ""
     busy: bool = False
     settled: bool = True
@@ -117,6 +123,7 @@ class OmpSessionRuntime:
         self._proxy = LoopbackProviderProxy()
         self._workers: dict[str, _ChatWorker] = {}
         self._idle_pool: list[_ChatWorker] = []
+        self._warmup_tasks: dict[tuple[Any, ...], asyncio.Task[bool]] = {}
         self._lock = asyncio.Lock()
         self._provider_revision = 0
         self._closing = False
@@ -200,6 +207,135 @@ class OmpSessionRuntime:
         )
         return scratch_cwd, ask_only, False
 
+    def _worker_signature(
+        self,
+        envelope: TaskEnvelope,
+        cwd: Path,
+        native_tools: tuple[str, ...],
+        approval_mode: str,
+        load_context: bool,
+        restricted: tuple[str, ...],
+    ) -> tuple[Any, ...]:
+        # Signature excludes ephemeral per-turn context (which goes in prompt) so workers stay warm.
+        return (
+            str(cwd),
+            native_tools,
+            approval_mode,
+            load_context,
+            restricted,
+            envelope.dialect,
+            bool(envelope.dbt_enabled and not envelope.advice_only),
+            bool(envelope.advice_only),
+            envelope.extra_env,
+        )
+
+    async def warm_up(
+        self,
+        *,
+        envelope: TaskEnvelope,
+        config: AIConfig,
+        effort: str = "",
+    ) -> bool:
+        """Quietly pre-spawn one local idle OMP worker so Turn 1 dispatches without cold-start lag.
+
+        Never downloads binaries and never sends network traffic to the configured AI provider.
+        """
+        if self._closing or self._transport_factory is not None:
+            return False
+        if not config.base_url or not config.model:
+            return False
+        agent_dir, scratch_cwd, session_dir = self._source_dirs(envelope.source_key)
+        cwd, native_tools, load_context = self._resolve_worker_launch(envelope, scratch_cwd)
+        approval_mode = envelope.approval_mode or "yolo"
+        restricted = tuple(envelope.restricted_folders)
+        signature = self._worker_signature(envelope, cwd, native_tools, approval_mode, load_context, restricted)
+        warm_key = (envelope.source_key, self._provider_revision, signature)
+
+        if any(
+            not w.client.is_closed
+            and w.source_key == envelope.source_key
+            and w.provider_revision == self._provider_revision
+            and w.signature == signature
+            and self._proxy.matches_config(w.grant.nonce, config)
+            for w in (*self._workers.values(), *self._idle_pool)
+        ):
+            return True
+
+        existing_task = self._warmup_tasks.get(warm_key)
+        if existing_task is not None and not existing_task.done():
+            try:
+                return await existing_task
+            except Exception:
+                return False
+
+        rev = self._provider_revision
+
+        async def _spawn_idle() -> bool:
+            info = await asyncio.to_thread(self.check_runtime, download=False)
+            if self._closing or rev != self._provider_revision or not info.available or not info.compatible:
+                return False
+            await self._proxy.start()
+            grant = self._proxy.register(config)
+            omp_thinking = _effort_to_omp_thinking(effort)
+            write_isolated_agent_config(
+                agent_dir,
+                proxy_base_url=grant.base_url,
+                proxy_nonce=grant.nonce,
+                model_id=grant.model_id,
+                max_tokens=config.max_output_tokens,
+                reasoning=True,
+                supports_usage=config.request_usage,
+                restricted_folders=restricted,
+            )
+            append_prompt = build_append_system_prompt(envelope)
+            cmd = build_omp_command(
+                info.path,
+                cwd=cwd,
+                session_dir=session_dir,
+                model_id=grant.model_id,
+                append_system_prompt=append_prompt,
+                thinking=omp_thinking,
+                allowed_tools=native_tools,
+                approval_mode=approval_mode,
+                load_context_files=load_context,
+            )
+            transport = SubprocessOmpTransport(cmd, env=build_omp_env(agent_dir, extra_env=envelope.extra_env), cwd=cwd)
+            client = OmpRpcClient(transport)
+            try:
+                await client.start()
+            except OmpRpcError:
+                self._proxy.revoke(grant.nonce)
+                return False
+            async with self._lock:
+                if self._closing or rev != self._provider_revision or len(self._idle_pool) >= _MAX_IDLE_POOL:
+                    self._proxy.revoke(grant.nonce)
+                    await client.close(force=True)
+                    return False
+                self._idle_pool.append(
+                    _ChatWorker(
+                        chat_id="",
+                        source_key=envelope.source_key,
+                        client=client,
+                        grant=grant,
+                        agent_dir=agent_dir,
+                        cwd=cwd,
+                        session_dir=session_dir,
+                        signature=signature,
+                        active_skill=envelope.skill,
+                        effort=omp_thinking,
+                        provider_revision=rev,
+                    )
+                )
+                return True
+
+        task = asyncio.create_task(_spawn_idle())
+        self._warmup_tasks[warm_key] = task
+        try:
+            return await task
+        finally:
+            if self._warmup_tasks.get(warm_key) is task:
+                self._warmup_tasks.pop(warm_key, None)
+
     async def _ensure_worker(
         self,
         *,
@@ -211,23 +347,20 @@ class OmpSessionRuntime:
         on_usage: UsageCallback | None,
         on_event: RuntimeEventCallback | None = None,
     ) -> _ChatWorker:
+        agent_dir, scratch_cwd, session_dir = self._source_dirs(envelope.source_key)
+        cwd, native_tools, load_context = self._resolve_worker_launch(envelope, scratch_cwd)
+        approval_mode = envelope.approval_mode or "yolo"
+        restricted = tuple(envelope.restricted_folders)
+        signature = self._worker_signature(envelope, cwd, native_tools, approval_mode, load_context, restricted)
+        # If a matching background pre-warm is already nearly ready, await it before acquiring lock!
+        warm_key = (envelope.source_key, self._provider_revision, signature)
+        warm_task = self._warmup_tasks.get(warm_key)
+        if warm_task is not None and not warm_task.done():
+            try:
+                await warm_task
+            except Exception:
+                pass
         async with self._lock:
-            agent_dir, scratch_cwd, session_dir = self._source_dirs(envelope.source_key)
-            cwd, native_tools, load_context = self._resolve_worker_launch(envelope, scratch_cwd)
-            approval_mode = envelope.approval_mode or "yolo"
-            restricted = tuple(envelope.restricted_folders)
-            # Signature excludes ephemeral per-turn context (which goes in prompt) so workers stay warm.
-            signature = (
-                str(cwd),
-                native_tools,
-                approval_mode,
-                load_context,
-                restricted,
-                envelope.dialect,
-                bool(envelope.dbt_enabled and not envelope.advice_only),
-                bool(envelope.advice_only),
-                envelope.extra_env,
-            )
 
             existing = self._workers.get(chat_id)
             if (
@@ -353,6 +486,7 @@ class OmpSessionRuntime:
                 cwd=cwd,
                 session_dir=session_dir,
                 signature=signature,
+                active_skill=envelope.skill,
                 effort=omp_thinking,
                 provider_revision=self._provider_revision,
             )
@@ -497,8 +631,15 @@ class OmpSessionRuntime:
                     pass
             elif not omp_thinking and worker.effort:
                 worker.effort = ""
+            # Warm skill switching: inject new skill instructions dynamically without restarting OMP.
+            effective_prompt = prompt
+            if envelope.skill and envelope.skill != worker.active_skill:
+                skill_block = build_dynamic_skill_block(envelope.skill)
+                if skill_block:
+                    effective_prompt = f"{skill_block}\n\n{prompt}"
+                worker.active_skill = envelope.skill
             on_event(RuntimeEvent("status", "Sending request to model…"))
-            outcome_fut = await worker.client.prompt(prompt, abort_existing=abort_existing)
+            outcome_fut = await worker.client.prompt(effective_prompt, abort_existing=abort_existing)
             raw_ceiling = envelope.task_elapsed_seconds
             ceiling = 0 if raw_ceiling == 0 else max(30, int(raw_ceiling or DEFAULT_TASK_ELAPSED_SECONDS))
             while not outcome_fut.done():
@@ -536,6 +677,26 @@ class OmpSessionRuntime:
             raise AIError(str(exc)) from None
         finally:
             worker.busy = False
+
+    async def compact_chat(
+        self,
+        chat_id: str,
+        custom_instructions: str | None = None,
+    ) -> tuple[bool, str]:
+        """Trigger OMP's native RPC context compaction on an idle active session."""
+        w = self._workers.get(chat_id)
+        if w is None or w.client.is_closed:
+            return False, "No active OMP session to compact yet. Send a message first."
+        if w.busy or not w.settled:
+            return False, "Wait for the active turn to finish before compacting context."
+        w.busy = True
+        try:
+            await w.client.compact(custom_instructions=(custom_instructions or "").strip() or None)
+            return True, "Compacted OMP conversation context."
+        except OmpRpcError as exc:
+            return False, str(exc) or "OMP compaction failed."
+        finally:
+            w.busy = False
 
     async def release_chat(self, chat_id: str) -> None:
         """Return a settled idle worker to the pool (e.g. on closing a chat tab)."""
@@ -578,6 +739,9 @@ class OmpSessionRuntime:
 
     async def providers_changed(self) -> None:
         self._provider_revision += 1
+        for task in list(self._warmup_tasks.values()):
+            task.cancel()
+        self._warmup_tasks.clear()
         self._proxy.revoke_all()
         workers = list(self._workers.values()) + list(self._idle_pool)
         self._workers.clear()

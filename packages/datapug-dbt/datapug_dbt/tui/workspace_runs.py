@@ -146,6 +146,107 @@ class WorkspaceRuns:
             self.ide.runs_panel.close_config()
             self.ide.runs_panel.show_runs(self._records)
 
+    def record_external_run(
+        self,
+        plan: DbtRun,
+        result: DbtRunResult,
+        *,
+        label: str = "",
+        messages: list[str] | tuple[str, ...] = (),
+    ) -> str | None:
+        """Record a dbt run initiated by AI tooling directly into RunsPanel, badges, and history."""
+        app = self.ide
+        if app._closing:
+            return None
+        scope = self._context()
+        if not scope[1]:
+            return None
+        if self._scope != scope:
+            self._scope = scope
+        target = plan.target
+        target_label = target.destination if target is not None else "Unknown target"
+        run_label = label.strip() or (f"AI · dbt {plan.verb}" + (f" {plan.selector}" if plan.selector else ""))
+        now = time()
+        record = RunRecord(uuid4().hex, *scope, run_label, target_label, now)
+        record.file = plan.model_path
+        try:
+            if plan.artifact_dir.is_relative_to(plan.root):
+                record.artifact_dir = plan.artifact_dir.relative_to(plan.root).as_posix()
+        except ValueError:
+            pass
+        try:
+            if plan.log_dir.is_relative_to(plan.root):
+                record.log_dir = plan.log_dir.relative_to(plan.root).as_posix()
+        except ValueError:
+            pass
+        record.invocation_id = result.invocation_id
+        if target is not None and result.invocation_route is not None:
+            record.route_digest = route_fingerprint(target, result.invocation_route)
+        record.exit_code = result.exit_code
+        record.status = "success" if result.exit_code == 0 else "failed"
+        record.finished = now
+        for row in result.nodes:
+            if row.rows_affected is not None:
+                record.reported_rows = (record.reported_rows or 0) + row.rows_affected
+            if row.unique_id not in record.nodes and len(record.nodes) >= MAX_NODES:
+                continue
+            record.nodes[row.unique_id] = RunNode(
+                row.unique_id,
+                row.status,
+                row.reason,
+                row.path,
+                row.row,
+                row.source_revision,
+                rows_affected=row.rows_affected,
+                execution_time=row.execution_time,
+            )
+        for line in messages[-40:]:
+            record.add_message(line)
+        if result.message and (not result.nodes or result.exit_code):
+            record.add_message(result.message)
+
+        source = app.session.source
+
+        def current() -> bool:
+            return not app._closing and scope == self._context() and source is app.session.source
+
+        actions = _Actions(plan, current, None, {})
+        actions.nodes.update((n.unique_id, n) for n in result.nodes if n.unique_id in record.nodes)
+        actions.error_detail = result.error_detail
+        if target == app._destination_target:
+            actions.evidence.update(
+                (n.unique_id, n) for n in result.nodes
+                if n.evidence is not None and n.unique_id in record.nodes
+            )
+        self._actions[record.id] = actions
+        if len(self._actions) > 8:
+            del self._actions[next(iter(self._actions))]
+
+        self._records.insert(0, record)
+        del self._records[MAX_RECORDS:]
+        self._unsaved[record.id] = record
+
+        async def _persist() -> None:
+            try:
+                await asyncio.to_thread(self.store.save, record)
+            except ValueError:
+                pass
+            else:
+                self._unsaved.pop(record.id, None)
+
+        try:
+            app.run_worker(_persist, name="Save AI dbt run", group=f"save-run-{record.id}", exclusive=False, exit_on_error=False)
+        except Exception:
+            pass
+
+        if self._here(record):
+            app.runs_panel.show_runs(self._records)
+            app.dbt_authoring.invalidate()
+            app.refresh_model_badges()
+            if target is not None and target.adapter == "sqlite":
+                app._refresh_dbt_destination()
+        return record.id
+
     def start(self, prepare: Callable[[str], DbtRun], *, label: str, vars_override: str,
               file_guard: Callable[[], bool] | None, expected: DbtRun | None, once: DbtTarget | None = None,
               verification: _Held | None = None) -> str | None:

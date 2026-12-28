@@ -95,6 +95,9 @@ _TOOL_LABELS: dict[str, str] = {
     "dbt_impact": "dbt impact",
     "dbt_compile_sql": "dbt compile",
     "dbt_find_references": "dbt refs",
+    "dbt_project_health": "dbt health",
+    "dbt_investigate_failure": "dbt diagnose",
+    "dbt_plan_rename": "dbt rename plan",
     "dbt_run_command": "dbt run",
     "dbt_recent_runs": "dbt runs",
 }
@@ -105,10 +108,11 @@ _SAFE_HINT_TOOLS = frozenset({
     "inspect_schema", "sample_table", "profile_table",
     "edit_current_sql", "create_sql_page", "edit_function_draft", "save_local_function",
     "dbt_project_graph", "dbt_analyze_model", "dbt_impact", "dbt_compile_sql",
-    "dbt_find_references", "dbt_run_command", "dbt_recent_runs",
+    "dbt_find_references", "dbt_project_health", "dbt_investigate_failure", "dbt_plan_rename",
+    "dbt_run_command", "dbt_recent_runs",
 })
 
-_DBT_REPAIR_RE = re.compile(r"\b(fix|failing|failed|failure|error|broken|debug|why did|broken test)\b", re.IGNORECASE)
+_DBT_REPAIR_RE = re.compile(r"\b(fix|failing|failed|failure|error|broken|debug|why did|broken test|investigate)\b", re.IGNORECASE)
 _DBT_TEST_RE = re.compile(r"\b(tests?|unit[_ ]?test|data[_ ]?test|not_null|unique|relationships|accepted_values|assertions?)\b", re.IGNORECASE)
 _DBT_MACRO_RE = re.compile(r"\b(macros?|jinja macro|adapter\.dispatch)\b", re.IGNORECASE)
 _DBT_REFACTOR_RE = re.compile(r"\b(rename|move|refactor|split|extract|propagate|blast radius|impact|downstream)\b", re.IGNORECASE)
@@ -116,6 +120,35 @@ _DBT_DOC_RE = re.compile(r"\b(document|documentation|descriptions?|docs?|explain
 
 _INLINE_MD_RE = re.compile(r"(`[^`\n]+`|\*\*[^*\n]+\*\*)")
 _ROLE_PREFIX_RE = re.compile(r"^(You(?: \([^)]+\))?|Assistant(?: \([^)]+\))?|DataPug):(.*)$")
+_SQL_CODE_RE = re.compile(
+    r"(\{\{.*?\}\}|\{%.*?%\}|--[^\n]*|'[^']*'|"
+    r"\b(?:SELECT|FROM|WHERE|WITH|JOIN|LEFT|RIGHT|INNER|OUTER|FULL|CROSS|ON|AS|GROUP|BY|ORDER|HAVING|"
+    r"LIMIT|OFFSET|UNION|ALL|DISTINCT|CASE|WHEN|THEN|ELSE|END|AND|OR|NOT|IN|IS|NULL|COALESCE|COUNT|SUM|AVG|MIN|MAX|OVER|PARTITION)\b)",
+    re.IGNORECASE,
+)
+_PIPE_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
+
+# Single source of truth for interactive `/` autocomplete and `/help`.
+# Tuple: (command, short_description, dbt_only)
+_SLASH_COMMANDS: tuple[tuple[str, str, bool], ...] = (
+    ("/fix", "Diagnose & fix failed dbt runs or diagnostics", True),
+    ("/test", "Author high-signal dbt tests & run them", True),
+    ("/impact", "Trace DAG & column blast radius + build selector", True),
+    ("/lineage", "Trace upstream/downstream & column lineage", True),
+    ("/review", "Audit model diagnostics, join fanout & missing tests", True),
+    ("/health", "1-call offline health audit of the whole dbt project", True),
+    ("/doc", "Write accurate model & column YAML descriptions", True),
+    ("/compile", "Render dbt Jinja SQL offline", True),
+    ("/rename", "Preview graph-verified model/column rename plan", True),
+    ("/compact", "Compact OMP context window for long sessions", False),
+    ("/expand", "Cycle AI width: Wide → Fullscreen → Docked (Alt+Z)", False),
+    ("/copy", "Copy the last assistant reply to clipboard", False),
+    ("/mode", "Switch approval/apply mode (auto|ask|apply|review)", False),
+    ("/model", "Switch provider or model for this chat", False),
+    ("/effort", "Set reasoning effort for this chat", False),
+    ("/new", "Start a fresh conversation (Ctrl+N)", False),
+    ("/help", "Show available slash commands", False),
+)
 
 
 def _select_dbt_skill(prompt: str, active_file: str = "") -> str:
@@ -148,8 +181,27 @@ def _append_inline_markdown(out: Text, line: str, base_style: str = "") -> None:
         out.append(line[pos:], style=base_style)
 
 
+def _append_sql_line(out: Text, line: str) -> None:
+    pos = 0
+    for match in _SQL_CODE_RE.finditer(line):
+        if match.start() > pos:
+            out.append(line[pos:match.start()], style="bright_cyan")
+        tok = match.group(0)
+        if tok.startswith(("{{", "{%")):
+            out.append(tok, style="bold yellow")
+        elif tok.startswith("--"):
+            out.append(tok, style="dim italic")
+        elif tok.startswith("'"):
+            out.append(tok, style="green")
+        else:
+            out.append(tok, style="bold blue")
+        pos = match.end()
+    if pos < len(line):
+        out.append(line[pos:], style="bright_cyan")
+
+
 def _render_transcript(raw: str) -> Text:
-    """Render transcript with clean role badges, headings, inline code, and fenced SQL/YAML blocks.
+    """Render transcript with crisp role badges, headings, tables, inline code, and highlighted SQL/Jinja fences.
 
     Preserves exact plain-text characters so `str(rendered) == raw` for search, copy, and tests.
     """
@@ -157,24 +209,34 @@ def _render_transcript(raw: str) -> Text:
         return Text("")
     out = Text()
     in_fence = False
+    fence_lang = ""
     for line in raw.splitlines(keepends=True):
         stripped = line.rstrip("\r\n")
         eol = line[len(stripped):]
-        if stripped.lstrip().startswith("```"):
-            in_fence = not in_fence
+        lstr = stripped.lstrip()
+        if lstr.startswith("```"):
+            if not in_fence:
+                in_fence = True
+                fence_lang = lstr[3:].strip().lower()
+            else:
+                in_fence = False
+                fence_lang = ""
             out.append(stripped, style="dim cyan")
             out.append(eol)
             continue
         if in_fence:
-            out.append(stripped, style="bright_cyan")
+            if fence_lang in {"", "sql", "jinja", "dbt", "postgres", "postgresql", "duckdb", "sqlite"}:
+                _append_sql_line(out, stripped)
+            else:
+                out.append(stripped, style="bright_cyan")
             out.append(eol)
             continue
         role_match = _ROLE_PREFIX_RE.match(stripped)
         if role_match:
             role, rest = role_match.group(1), role_match.group(2)
             role_style = (
-                "bold cyan" if role.startswith("You")
-                else "bold green" if role.startswith("Assistant")
+                "bold bright_cyan" if role.startswith("You")
+                else "bold bright_green" if role.startswith("Assistant")
                 else "bold yellow"
             )
             out.append(role + ":", style=role_style)
@@ -185,10 +247,28 @@ def _render_transcript(raw: str) -> Text:
             out.append(stripped, style="bold magenta")
             out.append(eol)
             continue
-        if stripped.lstrip().startswith(("- ", "* ", "• ")):
-            lead_len = len(stripped) - len(stripped.lstrip())
+        if _PIPE_TABLE_SEP_RE.match(stripped):
+            out.append(stripped, style="dim")
+            out.append(eol)
+            continue
+        if "|" in stripped and stripped.strip().startswith("|") and stripped.strip().endswith("|"):
+            parts = stripped.split("|")
+            for idx, part in enumerate(parts):
+                if idx:
+                    out.append("|", style="dim")
+                _append_inline_markdown(out, part)
+            out.append(eol)
+            continue
+        if lstr.startswith(("- ", "* ", "• ")):
+            lead_len = len(stripped) - len(lstr)
             out.append(stripped[: lead_len + 2], style="bold dim")
             _append_inline_markdown(out, stripped[lead_len + 2 :])
+            out.append(eol)
+            continue
+        num_match = re.match(r"^(\s*\d+\.\s+)(.*)$", stripped)
+        if num_match:
+            out.append(num_match.group(1), style="bold dim")
+            _append_inline_markdown(out, num_match.group(2))
             out.append(eol)
             continue
         _append_inline_markdown(out, stripped)
@@ -196,10 +276,45 @@ def _render_transcript(raw: str) -> Text:
     return out
 
 
+def _render_stream_text(raw: str) -> Text:
+    """Color-code live tool steps and thinking text in `#ai-stream`."""
+    if not raw:
+        return Text("")
+    out = Text()
+    in_thinking = False
+    for line in raw.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        eol = line[len(stripped):]
+        if stripped == "Thinking:":
+            in_thinking = True
+            out.append(stripped, style="dim bold magenta")
+            out.append(eol)
+            continue
+        if in_thinking:
+            out.append(stripped, style="dim italic")
+            out.append(eol)
+            continue
+        if stripped.startswith("✓ "):
+            out.append("✓ ", style="bold green")
+            out.append(stripped[2:], style="dim")
+        elif stripped.startswith("✗ "):
+            out.append("✗ ", style="bold red")
+            out.append(stripped[2:], style="red")
+        elif stripped.startswith("▸ "):
+            out.append("▸ ", style="bold cyan")
+            out.append(stripped[2:])
+        elif stripped.startswith("! "):
+            out.append("! ", style="bold yellow")
+            out.append(stripped[2:], style="yellow")
+        else:
+            out.append(stripped, style="dim")
+        out.append(eol)
+    return out
+
+
 _COMPOSER_SLASH_HELP = (
-    "Slash commands: /fix (diagnose & fix failures), /test (author & run tests), "
-    "/impact or /lineage (DAG & column blast radius), /review (fanout/SQL quality audit), "
-    "/doc (document model/columns), /compile (render SQL), /new, /model, /effort"
+    "Slash commands: /fix · /test · /impact · /lineage · /review · /health · /doc · /compile · /rename · "
+    "/compact · /expand (Alt+Z) · /copy · /mode · /model · /effort · /new  (type / or @model in composer)"
 )
 
 _MAX_STREAM_STEPS = 24
@@ -289,6 +404,17 @@ def _safe_tool_hint(
         val = args.get("resource") or args.get("path") or ""
         if isinstance(val, str) and val.strip():
             hint = val.strip()
+    elif tool_name == "dbt_project_health":
+        hint = "project audit"
+    elif tool_name == "dbt_investigate_failure":
+        val = args.get("unique_id") or args.get("model") or "latest failure"
+        if isinstance(val, str) and val.strip():
+            hint = val.strip()
+    elif tool_name == "dbt_plan_rename":
+        kind = str(args.get("kind") or "").strip()
+        target = str(args.get("column_name") or args.get("path") or "").strip()
+        new_name = str(args.get("new_name") or "").strip()
+        hint = f"{kind} {target} → {new_name}".strip()
     elif tool_name == "dbt_run_command":
         cmd = str(args.get("command") or "").strip()
         sel = str(args.get("select") or "").strip()
@@ -318,10 +444,49 @@ class _TurnActivity:
     retries: int = 0
     reply: StringIO = field(default_factory=StringIO, repr=False)
     steps: list[str] = field(default_factory=list, repr=False)
+    tool_receipts: list[tuple[str, str, bool]] = field(default_factory=list, repr=False)
     thinking: str = field(default="", repr=False)
     thinking_chars: int = 0
     thinking_withheld: bool = False
     stream_version: int = 0
+
+    def record_tool_end(self, label: str, hint: str, ok: bool) -> None:
+        self.tool_receipts.append((label, hint[:48], ok))
+        if len(self.tool_receipts) > 64:
+            del self.tool_receipts[:-64]
+
+    def format_tool_summary(self) -> str:
+        """Build a compact 1-line summary of tools used during this turn (e.g. '✓ dbt analyze · ✓ File edit ×2 · 3.1s')."""
+        if not self.tool_receipts:
+            return ""
+        # Group repeated identical labels while preserving order and keeping single-use hints.
+        order: list[tuple[str, bool]] = []
+        counts: dict[tuple[str, bool], int] = {}
+        first_hint: dict[tuple[str, bool], str] = {}
+        for label, hint, ok in self.tool_receipts:
+            key = (label, ok)
+            if key not in counts:
+                order.append(key)
+                counts[key] = 0
+                first_hint[key] = hint
+            counts[key] += 1
+        parts: list[str] = []
+        for key in order[:6]:
+            label, ok = key
+            mark = "✓" if ok else "✗"
+            cnt = counts[key]
+            hint = first_hint[key]
+            if cnt > 1:
+                parts.append(f"{mark} {label} ×{cnt}")
+            elif hint:
+                parts.append(f"{mark} {label} ({hint})")
+            else:
+                parts.append(f"{mark} {label}")
+        if len(order) > 6:
+            parts.append(f"+{len(order) - 6} more")
+        elapsed = max(0.1, monotonic() - self.started)
+        parts.append(f"{elapsed:.1f}s")
+        return " · ".join(parts)
 
     def note(self, phase: str) -> None:
         self.phase = phase
@@ -388,13 +553,33 @@ class ActivityToggle(Button):
 
 
 class ComposerArea(DraftTextArea):
-    """Enter sends; Shift+Enter inserts a newline without stealing button keys."""
+    """Enter sends; Shift+Enter inserts a newline; supports `/`, `@` popups and Up/Down history."""
 
     class Submitted(Message):
         """Enter asked to send the composer's text."""
 
     class FunctionsRequested(Message):
         """The user typed the local function-picker command."""
+
+    class PopupNavigate(Message):
+        def __init__(self, delta: int) -> None:
+            super().__init__()
+            self.delta = delta
+
+    class PopupAccept(Message):
+        def __init__(self, *, submit: bool) -> None:
+            super().__init__()
+            self.submit = submit
+
+    class PopupDismiss(Message):
+        pass
+
+    class HistoryStep(Message):
+        def __init__(self, delta: int) -> None:
+            super().__init__()
+            self.delta = delta
+
+    popup_open: bool = False
 
     def function_command_span(self) -> tuple[int, int] | None:
         if self.selection.start != self.selection.end:
@@ -412,10 +597,53 @@ class ComposerArea(DraftTextArea):
             return None
         return start, end
 
+    def mention_span(self) -> tuple[int, int, str] | None:
+        """Return ``(start, end, query)`` when the caret is typing an ``@resource`` mention."""
+        if self.selection.start != self.selection.end:
+            return None
+        text = self.text
+        assert isinstance(self.document, Document)
+        end = self.document.get_index_from_location(self.cursor_location)
+        i = end
+        while i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_./-"):
+            i -= 1
+        if i == 0 or text[i - 1] != "@":
+            return None
+        at = i - 1
+        if at > 0 and not text[at - 1].isspace():
+            return None
+        return at, end, text[i:end]
+
     async def _on_key(self, event: events.Key) -> None:
         self._restart_blink()
         if self.read_only:
             return
+        if self.popup_open:
+            if event.key == "up":
+                event.stop()
+                event.prevent_default()
+                self.post_message(self.PopupNavigate(-1))
+                return
+            if event.key == "down":
+                event.stop()
+                event.prevent_default()
+                self.post_message(self.PopupNavigate(1))
+                return
+            if event.key == "tab":
+                event.stop()
+                event.prevent_default()
+                self.post_message(self.PopupAccept(submit=False))
+                return
+            if event.key == "enter":
+                event.stop()
+                event.prevent_default()
+                self.post_message(self.PopupAccept(submit=True))
+                return
+            if event.key == "escape":
+                event.stop()
+                event.prevent_default()
+                self.post_message(self.PopupDismiss())
+                return
         if event.key == "enter":
             event.stop()
             event.prevent_default()
@@ -424,6 +652,14 @@ class ComposerArea(DraftTextArea):
             event.stop()
             event.prevent_default()
             self.insert("\n")
+        elif event.key == "up" and self.cursor_location[0] == 0 and "\n" not in self.text:
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.HistoryStep(-1))
+        elif event.key == "down" and self.cursor_location[0] == self.document.line_count - 1 and "\n" not in self.text:
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.HistoryStep(1))
         else:
             await super()._on_key(event)
             if event.is_printable and self.function_command_span() is not None:
@@ -748,10 +984,19 @@ class AIChat:
     last_turn_home: str = ""
     last_turn_paths: tuple[str, ...] = ()
     last_turn_status: str = ""
+    last_turn_tools: str = ""
+    prompt_history: list[str] = field(default_factory=list, repr=False)
 
     def __post_init__(self) -> None:
         if not self.omp_session_id:
             self.omp_session_id = self.id
+        if not self.prompt_history and self.transcript:
+            for line in self.transcript.splitlines():
+                if line.startswith("You: "):
+                    entry = line[5:].strip()
+                    if entry and (not self.prompt_history or self.prompt_history[-1] != entry):
+                        self.prompt_history.append(entry)
+            del self.prompt_history[:-50]
 
     @property
     def label(self) -> str:
@@ -825,6 +1070,8 @@ class AIChat:
             record["model_override"] = self.model_override
         if self.omp_session_id:
             record["omp_session_id"] = self.omp_session_id
+        if self.last_turn_tools:
+            record["last_turn_tools"] = self.last_turn_tools
         return record
 
     @property
@@ -844,6 +1091,7 @@ class AIChats:
             "target_key", "title", "transcript", "input", "turns", "visible",
             "selected", "closed", "status", "status_text", "unread",
             "effort", "provider_override", "model_override", "omp_session_id",
+            "last_turn_tools",
         }
         for key, saved in session.load_chats().items():
             filtered = {k: v for k, v in saved.items() if k in allowed_fields}
@@ -1222,8 +1470,6 @@ class AIChats:
 
         advice_only = (problem == "advice") or (run_fix is not None and self._run_fix_is_ignored_only(run_fix))
         dbt_home = target.dbt_home if (self.session.dbt_enabled and not advice_only) else ""
-        before_commit: str | None = None
-        dbt_cli_hint = ""
         if dbt_home:
             # Auto-save clean-revision dirty dbt tabs before OMP inspects/edits files on disk.
             autosave: Callable[[str], list[str]] | None = getattr(self.app, "_autosave_dirty_dbt_files", None)
@@ -1238,17 +1484,15 @@ class AIChats:
                     chat.diagnostics.record("Autosaved open dbt tabs", ", ".join(saved_paths))
                     if hasattr(self.app, "_ai_target") and target.model_folder is None and target.parameters is None:
                         target = self.app._ai_target()
-            diff_ctrl = getattr(self.app, "diff_controller", None)
-            if diff_ctrl is not None:
-                try:
-                    before_commit = diff_ctrl.begin_omp_turn(dbt_home)
-                except DbtError as exc:
-                    chat.status_text = str(exc)
-                    self.changed(chat)
-                    return False
-            hint_fn: Callable[[str, DbtTargetSettings | None], str] | None = getattr(self.app, "_dbt_cli_hint", None)
-            if callable(hint_fn):
-                dbt_cli_hint = hint_fn(dbt_home, target.dbt_settings)
+
+        # Screen the open draft synchronously before launching a worker so credential-bearing drafts refuse immediately.
+        if not advice_only:
+            try:
+                client.reject_credentials((target.document, target.details), secrets)
+            except client.CredentialEcho:
+                chat.status_text = "The open SQL draft or prompt contains a configured credential; nothing was sent."
+                self.changed(chat)
+                return False
 
         # Select skill and task envelope cleanly from launcher context.
         if skill_override:
@@ -1294,22 +1538,34 @@ class AIChats:
             native_tools = ("ask",) if "ask" in self.session.ai_allowed_native_tools else ()
         approval_mode: Literal["yolo", "write"] = "yolo" if self.session.ai_auto_approve_tools else "write"
 
-        # Wire official datapug-dbt superpower tools, Turn-1 DAG/lineage context, and dbt bash env.
+        # Wire official datapug-dbt superpower tools (lightweight handles only; heavy indexing & ShadowGit run off UI thread!).
         dbt_ext = get_dbt_extension() if dbt_home and not advice_only else None
         dbt_tool_ctx = None
         dbt_extra_specs = None
         dbt_extra_exec = None
-        dbt_turn_ctx: dict[str, Any] | None = None
-        extra_env: tuple[tuple[str, str], ...] = ()
+        active_analysis = None
         if dbt_ext is not None and dbt_home:
-            def _on_dbt_tool_run(plan: Any, result: Any) -> None:
-                del plan, result
-                refresh_badges = getattr(self.app, "refresh_model_badges", None)
-                if callable(refresh_badges):
-                    try:
-                        self.app.call_later(refresh_badges)
-                    except Exception:
-                        pass
+            def _on_dbt_tool_run(plan: Any, result: Any, lines: tuple[str, ...] = ()) -> None:
+                def _publish() -> None:
+                    runs_ctrl = getattr(self.app, "runs", None)
+                    recorder = getattr(runs_ctrl, "record_external_run", None) if runs_ctrl is not None else None
+                    if callable(recorder):
+                        try:
+                            recorder(plan, result, messages=lines)
+                            return
+                        except Exception:
+                            pass
+                    refresh_badges = getattr(self.app, "refresh_model_badges", None)
+                    if callable(refresh_badges):
+                        try:
+                            refresh_badges()
+                        except Exception:
+                            pass
+
+                try:
+                    self.app.call_later(_publish)
+                except Exception:
+                    pass
 
             diff_ctrl = getattr(self.app, "diff_controller", None)
             dbt_tool_ctx = dbt_ext.make_dbt_tool_context(
@@ -1343,10 +1599,6 @@ class AIChats:
                 if authoring is not None and getattr(authoring, "current", False)
                 else None
             )
-            dbt_turn_ctx = dbt_ext.build_dbt_turn_context(dbt_tool_ctx, active_analysis=active_analysis)
-            env_map = dbt_ext.build_dbt_omp_env(dbt_home, target.dbt_settings, self.session.dbt_runtime_path)
-            if env_map:
-                extra_env = tuple(sorted(env_map.items()))
 
         envelope = TaskEnvelope(
             action_id=action_id,
@@ -1368,7 +1620,7 @@ class AIChats:
                 home=dbt_home, file_path=target.dbt_file[1] if target.dbt_file else "",
             ),
             metadata_cache_info=self.session.schema_cache_info(source.id),
-            dbt_cli_hint=dbt_cli_hint,
+            dbt_cli_hint="",
             failure_context=failure_ctx,
             diagnostic_context=diagnostic_ctx,
             advice_only=advice_only,
@@ -1376,26 +1628,11 @@ class AIChats:
             allowed_native_tools=native_tools,
             approval_mode=approval_mode,
             restricted_folders=self.session.ai_restricted_folders,
-            extra_env=extra_env,
+            extra_env=(),
         )
 
         schema = self.session.schema_for(source.id) if self.session.ai_allow_schema_refreshes else None
-        turn_context = build_turn_context(
-            envelope,
-            document=target.document,
-            schema=schema,
-            allow_schema=self.session.ai_allow_schema_refreshes,
-            parameters=target.parameters,
-            function_details=target.details,
-            dbt_context=dbt_turn_ctx,
-        )
-        turn_prompt = compose_turn_prompt(prompt, turn_context)
-        try:
-            client.reject_credentials(turn_prompt, secrets)
-        except client.CredentialEcho:
-            chat.status_text = "The open SQL draft or prompt contains a configured credential; nothing was sent."
-            self.changed(chat)
-            return False
+        allow_schema = self.session.ai_allow_schema_refreshes
 
         def gen_check() -> bool:
             return (
@@ -1537,6 +1774,11 @@ class AIChats:
                 or " ".join(prompt.split())[:80]
             )
         chat.pending_prompt = "" if problem or run_fix else prompt
+        if not problem and not run_fix:
+            clean_hist = prompt.strip()
+            if clean_hist and (not chat.prompt_history or chat.prompt_history[-1] != clean_hist):
+                chat.prompt_history.append(clean_hist)
+                del chat.prompt_history[:-50]
         chat.transcript += f"You: {prompt}\n\n"
         chat.input = ""
         chat.activity = _TurnActivity("Steering" if steering else "Waiting for reply")
@@ -1569,13 +1811,18 @@ class AIChats:
                 chat,
                 config,
                 secrets + secret_forms(source_secrets),
+                secrets,
                 envelope,
                 broker,
+                target,
                 prompt,
-                turn_prompt,
+                schema,
+                allow_schema,
+                dbt_ext,
+                dbt_tool_ctx,
+                active_analysis,
                 turn_id,
                 dbt_home,
-                before_commit,
                 generation,
                 steering,
                 usage_cb,
@@ -1588,6 +1835,68 @@ class AIChats:
         self.persist(chat)
         self.changed(chat)
         return True
+
+    def prewarm(self, target: AITarget, chat: AIChat | None = None) -> None:
+        """Quietly pre-spawn an idle local OMP worker in background when the AI pane opens.
+
+        Never downloads binaries and never contacts the remote LLM provider.
+        """
+        if self.closing or getattr(self.session, "omp_transport_factory", None) is not None:
+            return
+        config = self.effective_config(chat)
+        if not config.base_url or not config.model:
+            return
+        source = self.session.sources.get(target.source_id) or self.session.source
+        source_key = (chat.source_key if chat else None) or self.session.source_key(target.source_id)
+        dbt_home = target.dbt_home if self.session.dbt_enabled else ""
+        native_tools: tuple[str, ...] = (
+            self.session.ai_allowed_native_tools
+            if dbt_home
+            else (("ask",) if "ask" in self.session.ai_allowed_native_tools else ())
+        )
+        approval_mode: Literal["yolo", "write"] = "yolo" if self.session.ai_auto_approve_tools else "write"
+        self.runtime.configured_omp_bin = self.session.omp_bin
+
+        async def _warm() -> None:
+            extra_env: tuple[tuple[str, str], ...] = ()
+            dbt_cli_hint = ""
+            dbt_ext = get_dbt_extension() if dbt_home else None
+            if dbt_ext is not None and dbt_home:
+                try:
+                    env_map, cli_hint = await asyncio.to_thread(
+                        lambda: (
+                            dbt_ext.build_dbt_omp_env(dbt_home, target.dbt_settings, self.session.dbt_runtime_path),
+                            dbt_ext.format_dbt_cli_hint(dbt_home, target.dbt_settings, self.session.dbt_runtime_path),
+                        )
+                    )
+                    if env_map:
+                        extra_env = tuple(sorted(env_map.items()))
+                    dbt_cli_hint = cli_hint
+                except Exception:
+                    pass
+            envelope = TaskEnvelope(
+                action_id="dbt-chat" if dbt_home else "sql-chat",
+                skill="dbt-model-authoring" if dbt_home else "sql-authoring",
+                request_class="agent",
+                source_key=source_key,
+                dialect=source.dialect,
+                server_version=source.server_version,
+                connected=self.session.source_connected(source.id),
+                dbt_enabled=bool(dbt_home),
+                project_root=dbt_home,
+                dbt_preferences=self.session.dbt_preferences,
+                dbt_cli_hint=dbt_cli_hint,
+                allowed_native_tools=native_tools,
+                approval_mode=approval_mode,
+                restricted_folders=self.session.ai_restricted_folders,
+                extra_env=extra_env,
+            )
+            try:
+                await self.runtime.warm_up(envelope=envelope, config=config, effort=config.effort)
+            except Exception:
+                pass
+
+        self._spawn_bg(_warm())
 
     def _supersede(self, chat: AIChat) -> None:
         if chat.activity and chat.activity.reply.tell():
@@ -1894,13 +2203,18 @@ class AIChats:
         chat: AIChat,
         config: client.AIConfig,
         stream_secrets: tuple[str, ...],
+        prompt_secrets: tuple[str, ...],
         envelope: TaskEnvelope,
         broker: HostToolBroker,
+        target: AITarget,
         user_prompt: str,
-        turn_prompt: str,
+        schema: Any,
+        allow_schema: bool,
+        dbt_ext: Any,
+        dbt_tool_ctx: Any,
+        active_analysis: Any,
         turn_id: str,
         dbt_home: str,
-        before_commit: str | None,
         generation: int,
         steering: bool,
         on_usage: client.UsageCallback,
@@ -1908,6 +2222,7 @@ class AIChats:
         credentials = client._CredentialStream(stream_secrets)
         thinking_credentials = client._CredentialStream(stream_secrets)
         withheld = False
+        before_commit: str | None = None
         session_key = chat.omp_session_id or chat.id
 
         def on_event(ev: RuntimeEvent) -> None:
@@ -1966,6 +2281,7 @@ class AIChats:
                     failed = ev.data.get("isError") is True
                     activity.note(f"{label} error" if failed else f"{label} ended")
                     activity.add_step(f"{'✗' if failed else '✓'} {detail}")
+                    activity.record_tool_end(label, hint, not failed)
                     chat.diagnostics.record("Tool end", detail)
                     # Live viewport refresh as OMP modifies files or runs commands in the project.
                     if not failed and dbt_home and ev.text in _MUTATING_NATIVE_TOOLS:
@@ -2010,6 +2326,64 @@ class AIChats:
             return await self._handle_rpc_ui_frame(chat, generation, frame)
 
         try:
+            # Prepare ShadowGit pre-turn snapshot, dbt Turn-1 context, and runtime env concurrently OFF the UI thread!
+            dbt_turn_ctx: dict[str, Any] | None = None
+            if dbt_home:
+                diff_ctrl = getattr(self.app, "diff_controller", None)
+                hint_fn: Callable[[str, DbtTargetSettings | None], str] | None = getattr(self.app, "_dbt_cli_hint", None)
+
+                def _prep_dbt_env() -> tuple[str, tuple[tuple[str, str], ...]]:
+                    hint = hint_fn(dbt_home, target.dbt_settings) if callable(hint_fn) else ""
+                    env_items: tuple[tuple[str, str], ...] = ()
+                    if dbt_ext is not None:
+                        env_map = dbt_ext.build_dbt_omp_env(dbt_home, target.dbt_settings, self.session.dbt_runtime_path)
+                        if env_map:
+                            env_items = tuple(sorted(env_map.items()))
+                    return hint, env_items
+
+                async def _prep_snapshot() -> str | None:
+                    if diff_ctrl is None:
+                        return None
+                    return await asyncio.to_thread(diff_ctrl.begin_omp_turn, dbt_home)
+
+                async def _prep_turn_ctx() -> dict[str, Any] | None:
+                    if dbt_ext is None or dbt_tool_ctx is None:
+                        return None
+                    return await asyncio.to_thread(
+                        dbt_ext.build_dbt_turn_context,
+                        dbt_tool_ctx,
+                        active_analysis=active_analysis,
+                        prompt=user_prompt,
+                    )
+
+                before_commit, dbt_turn_ctx, (dbt_cli_hint, extra_env) = await asyncio.gather(
+                    _prep_snapshot(),
+                    _prep_turn_ctx(),
+                    asyncio.to_thread(_prep_dbt_env),
+                )
+                envelope = replace(envelope, dbt_cli_hint=dbt_cli_hint, extra_env=extra_env)
+
+            turn_context = await asyncio.to_thread(
+                build_turn_context,
+                envelope,
+                document=target.document,
+                schema=schema,
+                allow_schema=allow_schema,
+                parameters=target.parameters,
+                function_details=target.details,
+                dbt_context=dbt_turn_ctx,
+            )
+            turn_prompt = compose_turn_prompt(user_prompt, turn_context)
+            try:
+                client.reject_credentials(turn_prompt, prompt_secrets)
+            except client.CredentialEcho:
+                raise client.AIError(
+                    "The open SQL draft or prompt contains a configured credential; nothing was sent."
+                ) from None
+
+            if self.closing or generation != chat.generation or not self._provider_current(chat):
+                raise asyncio.CancelledError
+
             outcome = await self.runtime.run_turn(
                 chat_id=session_key,
                 envelope=envelope,
@@ -2035,6 +2409,13 @@ class AIChats:
             client.reject_credentials((answer, outcome.error_message), stream_secrets)
             if answer:
                 chat.transcript += f"Assistant: {answer}\n\n"
+            tool_summary = activity.format_tool_summary()
+            if tool_summary:
+                try:
+                    client.reject_credentials(tool_summary, stream_secrets)
+                except client.CredentialEcho:
+                    tool_summary = ""
+            chat.last_turn_tools = tool_summary
             chat.pending_prompt = ""
             chat.settled = outcome.session_settled
 
@@ -2140,6 +2521,30 @@ class AIChats:
                     panel._set_input(chat.input)
         chat.pending_prompt = ""
         chat.activity = None
+
+    def compact(self, chat: AIChat, custom_instructions: str = "") -> bool:
+        """Run OMP's native RPC context compaction asynchronously on an idle chat."""
+        if self.closing or self.chats.get(chat.id) is not chat:
+            return False
+        if chat.worker is not None:
+            chat.status_text = "Wait for the active turn to finish before compacting context."
+            self.changed(chat)
+            return False
+        session_key = chat.omp_session_id or chat.id
+        chat.status_text = "Compacting OMP context…"
+        self.changed(chat)
+
+        async def _do_compact() -> None:
+            ok, msg = await self.runtime.compact_chat(session_key, custom_instructions=custom_instructions)
+            if self.closing or self.chats.get(chat.id) is not chat:
+                return
+            chat.status_text = msg
+            chat.diagnostics.record("Manual compaction", f"{'OK' if ok else 'ERR'}: {msg}")
+            self.persist(chat)
+            self.changed(chat)
+
+        self._spawn_bg(_do_compact())
+        return True
 
     def cancel(self, chat: AIChat) -> None:
         if chat.worker is None:
@@ -2606,18 +3011,50 @@ class ChatMore(ModalScreen[str | None]):
     #chat-more-menu Button { width: 100%; min-width: 1; padding: 0 1; text-align: left; }
     """
 
-    def __init__(self, chat: AIChat | None, target: AITarget, summary: str) -> None:
+    def __init__(
+        self,
+        chat: AIChat | None,
+        target: AITarget,
+        summary: str,
+        *,
+        expand_mode: int = 0,
+        auto_approve: bool = True,
+        auto_apply: bool = False,
+    ) -> None:
         super().__init__()
         self.chat, self.target, self.summary = chat, target, summary
+        self._expand_mode = expand_mode
+        self._auto_approve = auto_approve
+        self._auto_apply = auto_apply
 
     def compose(self) -> ComposeResult:
         chat = self.chat
         locked = chat is not None and (chat.worker is not None or not chat.matches_target(self.target))
         effort = "inherit" if chat is None or chat.effort is None else chat.effort or "provider default"
+        has_reply = bool(chat and "Assistant:" in chat.transcript)
+        expand_labels = {
+            0: "Expand AI pane → Wide (Alt+Z)",
+            1: "Expand AI pane → Fullscreen (Alt+Z)",
+            2: "Dock AI pane (Alt+Z)",
+        }
         with VerticalScroll(id="chat-more-menu", can_focus=False):
             yield Static(self.summary, markup=False)
             yield Button("Settings · AI provider", id="ai-settings", compact=True)
             yield Button(f"Effort · {effort}", id="ai-reasoning", compact=True, disabled=locked)
+            yield Button(expand_labels.get(self._expand_mode, "Expand AI pane (Alt+Z)"), id="ai-toggle-expand", compact=True)
+            if self.target.dbt_home:
+                yield Button(
+                    f"Approvals · {'Auto-approve' if self._auto_approve else 'Ask before writes'}",
+                    id="ai-toggle-approval",
+                    compact=True,
+                )
+                yield Button(
+                    f"Edits · {'Auto-apply' if self._auto_apply else 'Review diffs'}",
+                    id="ai-toggle-apply",
+                    compact=True,
+                )
+            yield Button("Compact context (/compact)", id="ai-compact", compact=True, disabled=locked or chat is None)
+            yield Button("Copy last reply (/copy)", id="ai-copy-last", compact=True, disabled=not has_reply)
             yield Button("Usage", id="ai-usage", compact=True)
             yield Button("Logs", id="ai-logs", compact=True, disabled=chat is None)
             yield Button("History", id="ai-history", compact=True)
@@ -2670,11 +3107,20 @@ class AIPanel(Vertical):
     #ai-header.stacked { layout: vertical; }
     #ai-header #ai-target { width: 1fr; }
     #ai-more { max-width: 6; }
+    #ai-expand { width: 3; min-width: 3; max-width: 3; }
     #ai-model-pick { text-wrap: nowrap; text-overflow: ellipsis; }
     #ai-tier, #ai-review-heading { height: auto; text-style: bold; color: $text-accent; }
     #ai-tier.caution { height: auto; text-style: bold; color: $warning; }
+    #ai-tier.error { height: auto; text-style: bold; color: $error; }
     #ai-turn-actions { height: 1; margin-bottom: 1; }
     #ai-turn-actions Button { min-width: 0; width: auto; padding: 0 1; margin-right: 1; }
+    #ai-quick-actions { display: none; height: 1; margin-top: 0; }
+    #ai-quick-actions Button { min-width: 0; width: auto; padding: 0 1; margin-right: 1; color: $text-muted; }
+    #ai-quick-actions Button:hover { color: $foreground; }
+    #ai-composer-popup {
+        display: none; height: auto; max-height: 7; margin: 0; padding: 0;
+        border: round $primary 65%; background: $panel;
+    }
     """
 
     if TYPE_CHECKING:
@@ -2689,6 +3135,7 @@ class AIPanel(Vertical):
         Binding("shift+tab", "previous_control", "Previous control", show=False, priority=True),
         Binding("ctrl+enter", "send", "Send", show=False, priority=True, id="ai_send"),
         Binding("alt+i", "toggle_activity", "Toggle chat activity", show=False, priority=True),
+        Binding("alt+z", "toggle_expand", "Expand or dock AI pane", show=False, priority=True),
         Binding("ctrl+n", "clear", "New chat", show=False, priority=True),
         Binding("escape", "close", "Back to query", show=False, priority=True, id="ai_close"),
     ]
@@ -2708,6 +3155,7 @@ class AIPanel(Vertical):
         self.return_focus = return_focus
         self.reveal = reveal
         self._turn_files: tuple[str, ...] = ()
+        self._turn_build_select: str = ""
         self.chat_id: str | None = None
         self._target_key: str | None = None
         self._composer: ComposerArea | None = None
@@ -2720,6 +3168,21 @@ class AIPanel(Vertical):
         self._model_summary = ""
         self._draft_target: AITarget | None = None
         self._draft_visible = False
+        self._expand_mode: int = 0  # 0=docked, 1=wide (~58%), 2=fullscreen (100%)
+        self._docked_width: int | None = None
+        self._has_ai_splitter: bool | None = None
+        self._popup_mode: str = ""  # "" | "slash" | "mention"
+        self._popup_span: tuple[int, int] = (0, 0)
+        self._popup_items: list[tuple[str, str, str]] = []
+        self._mention_warm_pending: bool = False
+        self._history_index: int | None = None
+        self._history_draft: str = ""
+        self._dirty_input_at: float = 0.0
+        self._transcript_base_key: tuple[str, int, int] | None = None
+        self._transcript_base_render: Text = Text("")
+        self._rendered_transcript_sig: tuple[str, int, int, int] | None = None
+        self._tier_cache_key: tuple[Any, ...] | None = None
+        self._tier_cache_val: tuple[str, bool, bool] = ("", False, False)
         self._ready = False
         self.display = False
 
@@ -2752,12 +3215,14 @@ class AIPanel(Vertical):
             yield Static("", id="ai-target", markup=False)
             with Horizontal(id="ai-pickers", classes="ai-buttons"):
                 yield Button("Model", id="ai-model-pick", compact=True)
+                yield Button("⤢", id="ai-expand", compact=True, tooltip="Expand or dock AI pane (Alt+Z)")
                 yield Button("+", id="conversation-new", compact=True, tooltip="New chat for this target (Ctrl+N)")
                 yield Button("More", id="ai-more", compact=True, tooltip="Chat settings, effort, usage, logs and history")
         yield Static("", id="ai-tier", markup=False)
         with VerticalScroll(id="ai-review"):
             with VerticalScroll(id="ai-conversation"):
                 yield Static("", id="ai-transcript", markup=False)
+            yield Static("", id="ai-turn-tools", markup=False)
             yield Static("", id="ai-status", markup=False)
             with Vertical(id="ai-question"):
                 yield Static("Clarification", classes="pane-title", id="ai-question-heading", markup=False)
@@ -2773,18 +3238,28 @@ class AIPanel(Vertical):
                              tooltip="Keep all pending AI edits without staging")
                 yield Button("Revert turn", id="ai-revert-turn", variant="error", compact=True,
                              tooltip="Restore all files touched in this turn to its pre-turn ShadowGit baseline")
+                yield Button("Build affected", id="ai-build-turn", variant="primary", compact=True,
+                             tooltip="Run dbt build --select on models modified in this turn")
         yield Static("", id="ai-activity", markup=False)
         stream_box = VerticalScroll(id="ai-stream-box")
         stream_box.can_focus = False
         with stream_box:
             yield Static("", id="ai-stream", markup=False)
+        with Horizontal(id="ai-quick-actions"):
+            yield Button("Fix", id="ai-qa-fix", compact=True, tooltip="/fix · Diagnose & fix failed runs or diagnostics")
+            yield Button("Test", id="ai-qa-test", compact=True, tooltip="/test · Author & run dbt data tests")
+            yield Button("Impact", id="ai-qa-impact", compact=True, tooltip="/impact · Trace DAG & column blast radius")
+            yield Button("Review", id="ai-qa-review", compact=True, tooltip="/review · Audit SQL, fanout & missing tests")
+            yield Button("Health", id="ai-qa-health", compact=True, tooltip="/health · Project-wide dbt health audit")
+            yield Button("Compile", id="ai-qa-compile", compact=True, tooltip="/compile · Render Jinja SQL offline")
+        yield OptionList(id="ai-composer-popup", compact=True)
         composer = ComposerArea(
             placeholder="Ask a question…",
             soft_wrap=True,
             highlight_cursor_line=False,
             id="ai-input",
         )
-        composer.tooltip = "Enter sends · Shift+Enter inserts a newline · \\fn opens saved functions"
+        composer.tooltip = "Enter sends · Shift+Enter newline · / commands · @model mention · ↑/↓ history · \\fn functions"
         yield composer
         with Horizontal(classes="ai-buttons"):
             yield Button("Attach", id="ai-evidence", compact=True, tooltip="Review a dbt object to attach as evidence")
@@ -2842,8 +3317,18 @@ class AIPanel(Vertical):
             if self._ready and self.is_mounted:
                 self._draw_chat()
 
+    def _debounced_flush_chat(self) -> None:
+        self._save_timer = None
+        remaining = 0.3 - (monotonic() - self._dirty_input_at)
+        if remaining > 0.02:
+            self._save_timer = self.set_timer(remaining, self._debounced_flush_chat)
+            return
+        self._flush_chat()
+
     @on(TextArea.Changed, "#ai-input")
     def _composer_changed(self, event: TextArea.Changed) -> None:
+        self._history_index = None
+        self._sync_composer_popup()
         if self.chat is None:
             self._capture_input()
             self._draw_chat()
@@ -2851,9 +3336,208 @@ class AIPanel(Vertical):
         if self.chat.input == event.text_area.text:
             return
         self.chat.input = event.text_area.text
-        if self._save_timer is not None:
-            self._save_timer.stop()
-        self._save_timer = self.set_timer(0.3, self._flush_chat)
+        self._dirty_input_at = monotonic()
+        if self._save_timer is None:
+            self._save_timer = self.set_timer(0.3, self._debounced_flush_chat)
+
+    def _close_composer_popup(self) -> None:
+        if not self._popup_mode and not self._popup_items:
+            return
+        self._popup_mode = ""
+        self._popup_items = []
+        if self._composer is not None:
+            self._composer.popup_open = False
+        try:
+            popup = self.query_one("#ai-composer-popup", OptionList)
+            popup.display = False
+            popup.clear_options()
+        except NoMatches:
+            pass
+
+    def _sync_composer_popup(self) -> None:
+        composer = self._composer
+        if not self._ready or composer is None or not composer.display:
+            self._close_composer_popup()
+            return
+        text = composer.text
+        # Ultra-fast path for normal typing: zero snapshot(), zero DOM queries!
+        if not text or (text[0] != "/" and "@" not in text):
+            self._close_composer_popup()
+            return
+        target = self.snapshot()
+
+        # 1) Slash-command autocomplete when typing `/...` on the first line (before first space)
+        if text[0] == "/" and "\n" not in text and " " not in text:
+            q = text.lower()
+            items = [
+                (cmd, cmd, desc)
+                for cmd, desc, dbt_only in _SLASH_COMMANDS
+                if (not dbt_only or bool(target.dbt_home)) and cmd.startswith(q)
+            ]
+            if items:
+                self._show_composer_popup("slash", (0, len(text)), items)
+                return
+            self._close_composer_popup()
+            return
+
+        # 2) `@resource` mention autocomplete in dbt workspaces (never blocks UI on cold disk scan!)
+        if target.dbt_home and (mspan := composer.mention_span()) is not None:
+            start, end, query = mspan
+            dbt_ext = get_dbt_extension()
+            if dbt_ext is not None:
+                cached = getattr(getattr(self.app, "dbt_authoring", None), "_index", None)
+                source = self.session.sources.get(target.source_id) or self.session.source
+                items = dbt_ext.list_dbt_mention_candidates(
+                    target.dbt_home,
+                    query=query,
+                    dialect=source.dialect,
+                    cached_index=cached,
+                    allow_disk=False,
+                    limit=10,
+                )
+                if items:
+                    self._show_composer_popup("mention", (start, end), items)
+                    return
+                if cached is None and not self._mention_warm_pending:
+                    self._mention_warm_pending = True
+                    home = target.dbt_home
+                    dialect = source.dialect
+
+                    async def _warm_mentions() -> None:
+                        try:
+                            await asyncio.to_thread(
+                                dbt_ext.list_dbt_mention_candidates,
+                                home,
+                                query="",
+                                dialect=dialect,
+                                allow_disk=True,
+                                limit=1,
+                            )
+                        finally:
+                            self._mention_warm_pending = False
+                        if self._ready and self.is_mounted:
+                            self._sync_composer_popup()
+
+                    self.app.run_worker(_warm_mentions, name="Warm dbt mentions", group="dbt-mentions", exclusive=True, exit_on_error=False)
+        self._close_composer_popup()
+
+    def _show_composer_popup(
+        self,
+        mode: str,
+        span: tuple[int, int],
+        items: list[tuple[str, str, str]],
+    ) -> None:
+        if mode == self._popup_mode and items == self._popup_items:
+            self._popup_span = span
+            return
+        self._popup_mode = mode
+        self._popup_span = span
+        self._popup_items = items
+        popup = self.query_one("#ai-composer-popup", OptionList)
+        opts = []
+        for idx, (_token, label, desc) in enumerate(items):
+            row = Text()
+            row.append(label, style="bold cyan")
+            if desc:
+                row.append("  ")
+                row.append(desc, style="dim")
+            opts.append(Option(row, id=str(idx)))
+        popup.clear_options().add_options(opts)
+        popup.highlighted = 0
+        popup.display = True
+        if self._composer is not None:
+            self._composer.popup_open = True
+
+    def _accept_composer_popup(self, *, submit: bool) -> None:
+        if not self._popup_mode or not self._popup_items or self._composer is None:
+            self._close_composer_popup()
+            return
+        popup = self.query_one("#ai-composer-popup", OptionList)
+        idx = popup.highlighted if popup.highlighted is not None else 0
+        if not (0 <= idx < len(self._popup_items)):
+            self._close_composer_popup()
+            return
+        token, _label, _desc = self._popup_items[idx]
+        mode = self._popup_mode
+        start, end = self._popup_span
+        composer = self._composer
+        assert isinstance(composer.document, Document)
+        self._close_composer_popup()
+        if mode == "slash":
+            if submit:
+                self._set_input(token)
+                self.action_send()
+            else:
+                self._set_input(token + " ")
+                composer.move_cursor(composer.document.end)
+                composer.focus()
+        elif mode == "mention":
+            replacement = f"@{token} "
+            composer.history.checkpoint()
+            composer.replace(
+                replacement,
+                composer.document.get_location_from_index(start),
+                composer.document.get_location_from_index(end),
+                maintain_selection_offset=False,
+            )
+            composer.move_cursor(composer.document.get_location_from_index(start + len(replacement)))
+            composer.history.checkpoint()
+            composer.focus()
+
+    @on(ComposerArea.PopupNavigate)
+    def _popup_navigate(self, event: ComposerArea.PopupNavigate) -> None:
+        event.stop()
+        if not self._popup_mode:
+            return
+        popup = self.query_one("#ai-composer-popup", OptionList)
+        if not popup.option_count:
+            return
+        cur = popup.highlighted if popup.highlighted is not None else 0
+        popup.highlighted = (cur + event.delta) % popup.option_count
+
+    @on(ComposerArea.PopupAccept)
+    def _popup_accept(self, event: ComposerArea.PopupAccept) -> None:
+        event.stop()
+        self._accept_composer_popup(submit=event.submit)
+
+    @on(ComposerArea.PopupDismiss)
+    def _popup_dismiss(self, event: ComposerArea.PopupDismiss) -> None:
+        event.stop()
+        self._close_composer_popup()
+
+    @on(OptionList.OptionSelected, "#ai-composer-popup")
+    def _popup_clicked(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self._accept_composer_popup(submit=self._popup_mode == "slash")
+
+    @on(ComposerArea.HistoryStep)
+    def _history_step(self, event: ComposerArea.HistoryStep) -> None:
+        event.stop()
+        chat = self.chat
+        composer = self._composer
+        if chat is None or composer is None or not chat.prompt_history:
+            return
+        hist = chat.prompt_history
+        if event.delta < 0:
+            if self._history_index is None:
+                self._history_draft = composer.text
+                self._history_index = len(hist) - 1
+            elif self._history_index > 0:
+                self._history_index -= 1
+            else:
+                return
+            self._set_input(hist[self._history_index])
+            composer.move_cursor(composer.document.end)
+        else:
+            if self._history_index is None:
+                return
+            if self._history_index < len(hist) - 1:
+                self._history_index += 1
+                self._set_input(hist[self._history_index])
+            else:
+                self._history_index = None
+                self._set_input(self._history_draft)
+            composer.move_cursor(composer.document.end)
 
     def _set_visible(self, visible: bool, *, persist: bool = False) -> bool:
         if persist and self.session.pane_visibility["ai"] != visible:
@@ -2943,6 +3627,7 @@ class AIPanel(Vertical):
         target = self._editor_target() if editor else self.snapshot()
         chat = self.manager.for_target(target) or self.manager.create(target, visible=True, placeholder=True)
         self._show_chat(chat, target)
+        self.manager.prewarm(target, chat)
 
     def fix_problem(self, message: str, *, advice_only: bool) -> None:
         self.target_changed()
@@ -3073,6 +3758,7 @@ class AIPanel(Vertical):
         actions = self.query_one("#ai-turn-actions", Horizontal)
         keep_btn = self.query_one("#ai-keep-turn", Button)
         revert_btn = self.query_one("#ai-revert-turn", Button)
+        build_btn = self.query_one("#ai-build-turn", Button)
 
         show = bool(
             chat is not None
@@ -3083,6 +3769,7 @@ class AIPanel(Vertical):
         )
         if not show or chat is None:
             heading.display = listing.display = actions.display = False
+            self._turn_build_select = ""
             if self._turn_files:
                 self._turn_files = ()
                 listing.clear_options()
@@ -3131,6 +3818,18 @@ class AIPanel(Vertical):
                 opts.append(Option(label, id=p))
             listing.clear_options().add_options(opts)
             listing.styles.height = "auto"
+            dbt_ext = get_dbt_extension()
+            cached_idx = getattr(getattr(self.app, "dbt_authoring", None), "_index", None)
+            self._turn_build_select = (
+                dbt_ext.recommended_dbt_build_select(
+                    chat.last_turn_home,
+                    chat.last_turn_paths,
+                    dialect=self.session.source.dialect,
+                    cached_index=cached_idx,
+                )
+                if dbt_ext is not None
+                else ""
+            )
         listing.display = True
 
         has_pending_review = bool(mgr is not None and mgr.mode == DiffMode.AI_REVIEW and mgr.locked_ai_paths())
@@ -3138,7 +3837,11 @@ class AIPanel(Vertical):
         keep_btn.disabled = not keep_btn.display
         revert_btn.display = status != "reverted"
         revert_btn.disabled = status == "reverted"
-        actions.display = keep_btn.display or revert_btn.display
+        build_btn.display = status != "reverted" and bool(self._turn_build_select)
+        build_btn.disabled = not build_btn.display
+        if build_btn.display:
+            build_btn.tooltip = f"Run dbt build --select {self._turn_build_select}"
+        actions.display = keep_btn.display or revert_btn.display or build_btn.display
 
     @on(OptionList.OptionSelected, "#ai-review-files")
     def _open_turn_file(self, event: OptionList.OptionSelected) -> None:
@@ -3152,6 +3855,8 @@ class AIPanel(Vertical):
         ):
             return
         self.app.open_dbt_file(chat.last_turn_home, event.option.id)
+        if self._expand_mode == 2:
+            self._set_expand_mode(0)
 
     @on(Button.Pressed, "#ai-keep-turn")
     def _keep_turn_pressed(self, event: Button.Pressed) -> None:
@@ -3170,6 +3875,15 @@ class AIPanel(Vertical):
             chat.status_text = "Reverted last AI turn to its pre-turn ShadowGit baseline."
             self.manager.persist(chat)
             self._draw_chat()
+
+    @on(Button.Pressed, "#ai-build-turn")
+    def _build_turn_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if not self._turn_build_select:
+            return
+        runner = getattr(self.app, "run_dbt_select_build", None)
+        if callable(runner):
+            runner(self._turn_build_select, label="Build AI changes")
 
     def _draw_controls(self, chat: AIChat | None, current: AITarget, *, matching: bool) -> None:
         busy = self.busy
@@ -3195,6 +3909,21 @@ class AIPanel(Vertical):
         attach.label = "Detach" if attached else "Attach"
         attach.tooltip = "Remove evidence from this chat" if attached else "Review a dbt object to attach as evidence"
         self.query_one("#ai-model-pick", Button).disabled = busy or not matching
+        qa = self.query_one("#ai-quick-actions", Horizontal)
+        qa.display = (
+            not busy
+            and not waiting
+            and not attached
+            and matching
+            and bool(current.dbt_home)
+            and not current.unavailable
+            and self.size.width >= 34
+        )
+        if qa.display:
+            self.query_one("#ai-qa-health", Button).display = self.size.width >= 44
+            self.query_one("#ai-qa-compile", Button).display = self.size.width >= 54
+        if waiting or busy:
+            self._close_composer_popup()
         if restore_focus and not waiting and not busy and self.screen is self.app.screen:
             composer.focus()
 
@@ -3212,18 +3941,29 @@ class AIPanel(Vertical):
             composer.border_subtitle = "Shift+Enter: newline" if self.size.width < 39 else "Enter: send · Shift+Enter: newline"
 
     def _draw_transcript(self, chat: AIChat, *, streaming: bool = False) -> None:
-        text = chat.transcript
+        base_text = chat.transcript
         activity = chat.activity
-        self._rendered_chars = activity.reply.tell() if activity else 0
-        if activity and self._rendered_chars:
-            text += f"Assistant: {activity.reply.getvalue()}"
+        reply_len = activity.reply.tell() if activity else 0
+        self._rendered_chars = reply_len
+        base_key = (chat.id, len(base_text), hash(base_text))
+        sig = (*base_key, reply_len)
+        if sig == self._rendered_transcript_sig:
+            return
+        self._rendered_transcript_sig = sig
+        if base_key != self._transcript_base_key:
+            self._transcript_base_key = base_key
+            self._transcript_base_render = _render_transcript(base_text)
+        if activity and reply_len:
+            rendered = self._transcript_base_render.copy()
+            rendered.append_text(_render_transcript(f"Assistant: {activity.reply.getvalue()}"))
+        else:
+            rendered = self._transcript_base_render
         transcript = self.query_one("#ai-transcript", Static)
-        if str(transcript.content) != text:
-            conversation = self.query_one("#ai-conversation", VerticalScroll)
-            follow = not streaming or conversation.is_vertical_scroll_end
-            transcript.update(_render_transcript(text))
-            if follow:
-                conversation.scroll_end(animate=False)
+        conversation = self.query_one("#ai-conversation", VerticalScroll)
+        follow = not streaming or conversation.is_vertical_scroll_end
+        transcript.update(rendered)
+        if follow:
+            conversation.scroll_end(animate=False)
 
     def action_toggle_activity(self) -> None:
         chat = self.chat
@@ -3273,8 +4013,8 @@ class AIPanel(Vertical):
         was_hidden = not stream_box.display
         follow = was_hidden or stream_box.is_vertical_scroll_end
         stream_box.display = True
-        if stream.content != text:
-            stream.update(text)
+        if str(stream.content) != text:
+            stream.update(_render_stream_text(text))
             if follow:
                 stream_box.scroll_end(animate=False)
 
@@ -3329,7 +4069,10 @@ class AIPanel(Vertical):
         self._draw_controls(chat, current, matching=matching)
         self._sync_activity(chat)
         if chat is None:
-            self.query_one("#ai-transcript", Static).update("")
+            if self._rendered_transcript_sig is not None:
+                self._rendered_transcript_sig = None
+                self.query_one("#ai-transcript", Static).update("")
+            self._draw_turn_tools(None)
             self._draw_status(current.unavailable)
             self.query_one("#ai-question").display = False
             self.query_one("#ai-question-other", Input).value = ""
@@ -3339,6 +4082,7 @@ class AIPanel(Vertical):
 
         stale = chat.target is not None and not self.manager._provider_current(chat)
         self._draw_transcript(chat)
+        self._draw_turn_tools(chat)
         status = chat.status_text
         if chat.ui_request and status in (_WAITING_FOR_APPROVAL, _WAITING_FOR_ANSWER):
             status = ""
@@ -3355,6 +4099,29 @@ class AIPanel(Vertical):
         self._draw_status(status.strip())
         self._draw_ui_prompt(chat, matching=matching, stale=stale)
 
+    def _draw_turn_tools(self, chat: AIChat | None) -> None:
+        bar = self.query_one("#ai-turn-tools", Static)
+        summary = chat.last_turn_tools if (chat is not None and chat.worker is None) else ""
+        bar.display = bool(summary)
+        if not summary:
+            if bar.content:
+                bar.update("")
+            return
+        if str(bar.content) != summary:
+            styled = Text()
+            for idx, part in enumerate(summary.split(" · ")):
+                if idx:
+                    styled.append(" · ", style="dim")
+                if part.startswith("✓ "):
+                    styled.append("✓ ", style="bold green")
+                    styled.append(part[2:], style="dim")
+                elif part.startswith("✗ "):
+                    styled.append("✗ ", style="bold red")
+                    styled.append(part[2:], style="red")
+                else:
+                    styled.append(part, style="dim")
+            bar.update(styled)
+
     def on_resize(self) -> None:
         if self._ready:
             self._fit_header()
@@ -3363,7 +4130,8 @@ class AIPanel(Vertical):
 
     def _fit_header(self) -> None:
         picker = self.query_one("#ai-model-pick", Button)
-        controls = max(6, Content.from_text(picker.label).cell_length) + 3 + 6
+        expand_w = 3 if self.query_one("#ai-expand", Button).display else 0
+        controls = max(6, Content.from_text(picker.label).cell_length) + expand_w + 3 + 6
         context = self.query_one("#ai-target", Static)
         stacked = Content(str(context.content)).cell_length + 1 + controls > self.size.width
         self.query_one("#ai-header").set_class(stacked, "stacked")
@@ -3428,27 +4196,96 @@ class AIPanel(Vertical):
         restricted = bool(chat and (chat.attachment or (running and chat.advice_only)))
         if restricted:
             badge = "Evidence only · No page, history or tools" if chat and chat.attachment else "Advice only · No tools"
+            has_failed = has_warn = False
         elif target and target.dbt_home:
-            parts = [
-                "OMP native",
-                "Auto-approve" if auto_approve else "Ask before writes",
-                "Auto-apply" if auto_apply else "Review diffs",
-            ]
-            badge = " · ".join(parts)
+            authoring = getattr(self.app, "dbt_authoring", None)
+            cached_idx = getattr(authoring, "_index", None) if authoring is not None else None
+            active_analysis = (
+                getattr(getattr(authoring, "_feedback", None), "analysis", None)
+                if authoring is not None and getattr(authoring, "current", False)
+                else None
+            )
+            runs_ctrl = getattr(self.app, "runs", None)
+            recs = getattr(runs_ctrl, "records", ()) if runs_ctrl is not None else ()
+            latest_rec = recs[0] if recs else None
+            tier_key = (
+                target.dbt_home,
+                target.dbt_file[1] if target.dbt_file else "",
+                id(cached_idx),
+                id(active_analysis),
+                (latest_rec.id, latest_rec.status, len(latest_rec.nodes)) if latest_rec is not None else None,
+                auto_approve,
+                auto_apply,
+            )
+            if tier_key == self._tier_cache_key:
+                badge, has_failed, has_warn = self._tier_cache_val
+            else:
+                has_failed = has_warn = False
+                parts: list[str] = []
+                dbt_ext = get_dbt_extension()
+                if dbt_ext is not None:
+                    stat = dbt_ext.build_dbt_status_summary(
+                        target.dbt_home,
+                        active_file=target.dbt_file[1] if target.dbt_file else "",
+                        dialect=self.session.source.dialect,
+                        cached_index=cached_idx,
+                        active_analysis=active_analysis,
+                        runs=runs_ctrl,
+                    )
+                    if stat.get("resource"):
+                        parts.append(f"{stat['resource']} ({stat.get('upstream', 0)}↑ {stat.get('downstream', 0)}↓)")
+                    if stat.get("failed_nodes"):
+                        fn = stat["failed_nodes"]
+                        parts.append(f"✗ {fn} failed")
+                        has_failed = True
+                    if stat.get("diagnostics"):
+                        parts.append(f"⚠ {stat['diagnostics']} diag")
+                        has_warn = True
+                    if stat.get("fanout_risks"):
+                        parts.append(f"⚠ {stat['fanout_risks']} fanout")
+                        has_warn = True
+                mode_tag = f"{'Auto' if auto_approve else 'Ask'} · {'Auto-apply' if auto_apply else 'Review'}"
+                parts.append(mode_tag)
+                badge = " · ".join(parts)
+                self._tier_cache_key = tier_key
+                self._tier_cache_val = (badge, has_failed, has_warn)
         else:
             badge = "SQL / DB tools only · No host shell"
-        tier.set_class(not auto_approve and not restricted and bool(target and target.dbt_home), "caution")
+            has_failed = has_warn = False
+        tier.set_class(has_failed, "error")
+        tier.set_class(not has_failed and (has_warn or (not auto_approve and not restricted and bool(target and target.dbt_home))), "caution")
         if tier.content != badge:
             tier.update(badge)
+
+        expand_btn = self.query_one("#ai-expand", Button)
+        if self._has_ai_splitter is None:
+            try:
+                self.app.query_one("#ai-splitter")
+                self._has_ai_splitter = True
+            except NoMatches:
+                self._has_ai_splitter = False
+        layout = getattr(self.app, "workspace_layout", None)
+        can_expand = bool(
+            self._has_ai_splitter
+            and (layout is None or not layout.compact)
+            and self.app.size.width > 96
+        )
+        expand_btn.display = can_expand
+        expand_btn.label = "⤡" if self._expand_mode == 2 else ("◫" if self._expand_mode == 1 else "⤢")
+        expand_btn.tooltip = (
+            "Dock AI pane (Alt+Z)" if self._expand_mode == 2 else
+            "Fullscreen AI pane (Alt+Z)" if self._expand_mode == 1 else
+            "Widen AI pane: Wide → Fullscreen (Alt+Z)"
+        )
 
         self.query_one("#ai-input", TextArea).placeholder = (
             "Draft here · Set up AI above to send" if not configured else
             "Ask about this evidence…" if chat and chat.attachment else
             "Describe the model or paste SQL…" if current.model_folder is not None else
             "Ask about this function…" if current.parameters is not None else
-            "Ask about this dbt file… (/fix /test /impact /doc /review)" if current.dbt_file else
-            "Ask about this dbt project… (/fix /test /impact /doc /new)" if current.dbt_home else
-            "Ask about this query… · \\fn functions" if current.identity[-1] else
+            "Ask about this dbt file… (/ commands · @model)" if current.dbt_file else
+            "Ask about this dbt project… (/ commands · @model)" if current.dbt_home else
+            "Ask about this query… · /help · \\fn" if current.identity[-1] else
             "Ask about this workspace…"
         )
 
@@ -3618,17 +4455,23 @@ class AIPanel(Vertical):
             self.manager.answer_ui_request(chat, req.options[choice].value)
 
     def action_next_control(self) -> None:
+        if self._popup_mode:
+            self._accept_composer_popup(submit=False)
+            return
         self._focus_control(1)
 
     def action_previous_control(self) -> None:
+        if self._popup_mode:
+            self._close_composer_popup()
+            return
         self._focus_control(-1)
 
     def _focus_control(self, direction: int) -> None:
         names = ("question-options", "question-other", "question-submit") if self.query_one("#ai-question").display else ()
         names += (
-            "review-files", "keep-turn", "revert-turn",
+            "review-files", "keep-turn", "revert-turn", "build-turn",
             "input", "send", "cancel", "activity-toggle", "evidence",
-            "more", "model-pick", "conversation",
+            "more", "model-pick", "expand", "conversation",
         )
         controls = [self.query_one(f"#ai-{name}") for name in names]
         controls.append(self.query_one("#conversation-new"))
@@ -3641,8 +4484,22 @@ class AIPanel(Vertical):
 
     @on(Button.Pressed)
     def _pressed(self, event: Button.Pressed) -> None:
+        quick_slash = {
+            "ai-qa-fix": "/fix",
+            "ai-qa-test": "/test",
+            "ai-qa-impact": "/impact",
+            "ai-qa-review": "/review",
+            "ai-qa-health": "/health",
+            "ai-qa-compile": "/compile",
+        }
+        bid = event.button.id
+        if bid in quick_slash:
+            event.stop()
+            self._run_quick_slash(quick_slash[bid])
+            return
         actions = {
             "ai-send": self.action_send,
+            "ai-expand": self.action_toggle_expand,
             "conversation-new": self.action_clear,
             "ai-cancel": self.action_cancel,
             "ai-activity-toggle": self.action_toggle_activity,
@@ -3650,10 +4507,93 @@ class AIPanel(Vertical):
             "ai-evidence": self.action_evidence,
             "ai-model-pick": self.action_model_pick,
         }
-        action = actions.get(event.button.id) if event.button.id is not None else None
+        action = actions.get(bid) if bid is not None else None
         if action is not None:
             event.stop()
             action()
+
+    def _run_quick_slash(self, cmd: str) -> None:
+        self.target_changed()
+        if self.busy:
+            return
+        if self.chat is None:
+            chat = self.manager.create(self.snapshot(), visible=True, placeholder=True)
+            self.chat_id = chat.id
+        self._set_input(cmd)
+        self.action_send()
+
+    @property
+    def _expanded(self) -> bool:
+        return self._expand_mode > 0
+
+    def _set_expand_mode(self, mode: int) -> None:
+        """Set AI pane width mode: 0=Docked, 1=Wide (~58%), 2=Fullscreen (100%)."""
+        from .layout import PaneSplitter
+
+        layout = getattr(self.app, "workspace_layout", None)
+        if layout is not None and layout.compact:
+            self._status("AI pane already uses full width in compact layout.")
+            return
+        try:
+            splitter = self.app.query_one("#ai-splitter", PaneSplitter)
+        except NoMatches:
+            return
+        target_mode = mode % 3
+        if self._expand_mode == 0 and target_mode > 0:
+            self._docked_width = splitter.preferred_size or self.app.query_one("#assistant-slot").outer_size.width or 44
+        self._expand_mode = target_mode
+        if target_mode == 2:
+            if layout is not None:
+                layout.set_ai_fullscreen(True)
+        else:
+            if layout is not None:
+                layout.set_ai_fullscreen(False)
+            if target_mode == 1:
+                target_width = max(64, int(self.app.size.width * 0.58))
+                splitter.preferred_size = min(splitter.max_size, target_width)
+            else:
+                splitter.preferred_size = self._docked_width or 44
+            splitter.refresh_size()
+        self._draw_chat()
+        self.call_after_refresh(self._draw_chat)
+
+    def action_toggle_expand(self) -> None:
+        """Cycle AI focus width: Docked → Wide (58%) → Fullscreen (100%) → Docked."""
+        self._set_expand_mode((self._expand_mode + 1) % 3)
+
+    def action_copy_last_reply(self) -> None:
+        chat = self.chat
+        if chat is None or "Assistant:" not in chat.transcript:
+            self._status("No assistant reply to copy yet.")
+            return
+        last = chat.transcript.rsplit("Assistant:", 1)[-1].strip()
+        if "\n\nYou:" in last:
+            last = last.split("\n\nYou:", 1)[0].strip()
+        if not last:
+            self._status("No assistant reply to copy yet.")
+            return
+        self.app.copy_to_clipboard(last)
+        self._status(f"Copied last assistant reply ({len(last):,} chars) to clipboard.")
+
+    def _toggle_approval_mode(self) -> None:
+        new_val = not self.session.ai_auto_approve_tools
+        try:
+            self.session.update_settings(ai_auto_approve_tools=new_val)
+        except ValueError as exc:
+            self._status(str(exc))
+            return
+        self._status("AI tool approvals: Auto-approve" if new_val else "AI tool approvals: Ask before writes")
+        self._draw_chat()
+
+    def _toggle_auto_apply(self) -> None:
+        new_val = not self.session.ai_auto_accept
+        try:
+            self.session.update_settings(ai_auto_accept=new_val)
+        except ValueError as exc:
+            self._status(str(exc))
+            return
+        self._status("AI file edits: Auto-apply (Revert still available)" if new_val else "AI file edits: Review diffs (Keep/Revert)")
+        self._draw_chat()
 
     @on(ComposerArea.Submitted)
     def _submitted(self, event: ComposerArea.Submitted) -> None:
@@ -3765,6 +4705,21 @@ class AIPanel(Vertical):
             if choice == "ai-open-model":
                 self.app.action_open_chat_model()
                 return
+            if choice == "ai-toggle-expand":
+                self.action_toggle_expand()
+                return
+            if choice == "ai-compact" and chat is not None:
+                self.manager.compact(chat)
+                return
+            if choice == "ai-copy-last":
+                self.action_copy_last_reply()
+                return
+            if choice == "ai-toggle-approval":
+                self._toggle_approval_mode()
+                return
+            if choice == "ai-toggle-apply":
+                self._toggle_auto_apply()
+                return
             actions = {
                 "ai-settings": self.action_settings,
                 "ai-reasoning": self.action_reasoning,
@@ -3774,7 +4729,17 @@ class AIPanel(Vertical):
             }
             actions[choice]()
 
-        self.app.push_screen(ChatMore(chat, target, summary), selected)
+        self.app.push_screen(
+            ChatMore(
+                chat,
+                target,
+                summary,
+                expand_mode=self._expand_mode,
+                auto_approve=self.session.ai_auto_approve_tools,
+                auto_apply=self.session.ai_auto_accept,
+            ),
+            selected,
+        )
 
     def action_history(self) -> None:
         self._flush_chat()
@@ -3875,13 +4840,66 @@ class AIPanel(Vertical):
             self._set_input("")
             self._status(_COMPOSER_SLASH_HELP)
             return True, "", ""
+        if cmd == "/compact":
+            self._set_input("")
+            if self.chat is None:
+                self._status("No active conversation to compact yet.")
+            else:
+                self.manager.compact(self.chat, rest)
+            return True, "", ""
+        if cmd == "/expand":
+            self._set_input("")
+            arg = rest.lower()
+            if arg in {"dock", "docked", "off", "0"}:
+                self._set_expand_mode(0)
+            elif arg in {"wide", "split", "1"}:
+                self._set_expand_mode(1)
+            elif arg in {"full", "fullscreen", "max", "2"}:
+                self._set_expand_mode(2)
+            else:
+                self.action_toggle_expand()
+            return True, "", ""
+        if cmd == "/copy":
+            self._set_input("")
+            self.action_copy_last_reply()
+            return True, "", ""
+        if cmd == "/mode":
+            self._set_input("")
+            arg = rest.lower()
+            if arg in {"auto", "auto-approve"}:
+                if not self.session.ai_auto_approve_tools:
+                    self._toggle_approval_mode()
+                else:
+                    self._status("AI tool approvals already set to Auto-approve.")
+            elif arg in {"ask", "prompt"}:
+                if self.session.ai_auto_approve_tools:
+                    self._toggle_approval_mode()
+                else:
+                    self._status("AI tool approvals already set to Ask before writes.")
+            elif arg in {"apply", "auto-apply"}:
+                if not self.session.ai_auto_accept:
+                    self._toggle_auto_apply()
+                else:
+                    self._status("AI file edits already set to Auto-apply.")
+            elif arg in {"review", "diff"}:
+                if self.session.ai_auto_accept:
+                    self._toggle_auto_apply()
+                else:
+                    self._status("AI file edits already set to Review diffs.")
+            else:
+                self._status(
+                    f"Current mode: {'Auto-approve' if self.session.ai_auto_approve_tools else 'Ask before writes'} · "
+                    f"{'Auto-apply' if self.session.ai_auto_accept else 'Review diffs'}. "
+                    "Usage: /mode auto | ask | apply | review"
+                )
+            return True, "", ""
         if not target.dbt_home:
             return False, raw, ""
         active = target.dbt_file[1] if target.dbt_file else "the active dbt model"
         if cmd == "/fix":
             focus = f" Focus: {rest}" if rest else ""
             prompt = (
-                f"Diagnose and fix any recent dbt run failures (call dbt_recent_runs with only_failures=true) "
+                f"Diagnose and fix any recent dbt run failures (call dbt_investigate_failure first) "
                 f"or offline diagnostics on {active} (call dbt_analyze_model), apply minimal root-cause edits, "
                 f"and verify with dbt_run_command.{focus}"
             )
@@ -3899,6 +4917,21 @@ class AIPanel(Vertical):
                 f"Analyze the DAG lineage and downstream impact of {subject} using dbt_project_graph, "
                 f"dbt_analyze_model, and dbt_impact. Summarize upstream/downstream dependencies, column lineage, "
                 f"join fanout risks, breaking changes, and the recommended dbt build selector."
+            )
+            return False, prompt, "dbt-refactor"
+        if cmd == "/health":
+            focus = f" Focus: {rest}" if rest else ""
+            prompt = (
+                f"Run dbt_project_health across this dbt project and summarize the highest-priority issues: "
+                f"broken refs/sources, join fanout risks, SQL diagnostics, untested models with downstream dependents, "
+                f"and documentation coverage gaps.{focus}"
+            )
+            return False, prompt, "dbt-model-authoring"
+        if cmd == "/rename":
+            focus = f" Target request: {rest}" if rest else f" Active file: {active}"
+            prompt = (
+                f"Use dbt_plan_rename first to compute a graph- and AST-verified rename plan before editing any files, "
+                f"summarize every affected SQL/YAML/test rewrite, and apply cleanly if unambiguous.{focus}"
             )
             return False, prompt, "dbt-refactor"
         if cmd == "/doc":
@@ -3925,6 +4958,8 @@ class AIPanel(Vertical):
         return False, raw, ""
 
     def action_send(self) -> None:
+        self._close_composer_popup()
+        self._history_index = None
         self.target_changed()
         if self.query_one("#ai-send").disabled:
             return
@@ -3999,6 +5034,11 @@ class AIPanel(Vertical):
             self._composer.focus()
 
     def action_close(self) -> None:
+        if self._popup_mode:
+            self._close_composer_popup()
+            return
+        if self._expand_mode == 2:
+            self._set_expand_mode(0)
         if self._set_visible(False, persist=True) and self.chat is not None:
             self.chat.visible = False
         self._flush_chat()

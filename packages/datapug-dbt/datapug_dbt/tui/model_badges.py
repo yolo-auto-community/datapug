@@ -10,6 +10,7 @@ Computes four independent, non-blocking status signals purely from cached in-mem
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -75,6 +76,7 @@ def _norm_path(path: str) -> str:
     return path.replace("\\", "/").lstrip("./").strip()
 
 
+@lru_cache(maxsize=256)
 def _resolved_str(path: str) -> str:
     if not path:
         return ""
