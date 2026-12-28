@@ -1087,8 +1087,11 @@ def test_cancellation_during_spawn_still_reaps_the_child(project, monkeypatch):
             await release.wait()
             return child
 
+        from datapug import process as proc_mod
+
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
         monkeypatch.setattr(runtime, "_stop_process_tree", lambda process, job: process.kill())
+        monkeypatch.setattr(proc_mod, "_stop_process_tree", lambda process, job: process.kill())
         task = asyncio.create_task(runtime._execute(run, run.args, runtime._Events("debug", 50, None)))
         await starting.wait()
         task.cancel()

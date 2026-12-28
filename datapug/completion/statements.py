@@ -691,7 +691,7 @@ def _scan_one_statement(
                 in_cte_header = False
                 cte_closed = False
                 stmt_head = w
-                seen_main_query = True
+                seen_main_query = w != "INSERT"
                 i += 1
                 continue
             if w == "INSERT":

@@ -1071,7 +1071,11 @@ class AIChat:
         if self.omp_session_id:
             record["omp_session_id"] = self.omp_session_id
         if self.last_turn_tools:
-            record["last_turn_tools"] = self.last_turn_tools
+            clean_tools = "".join(
+                ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in self.last_turn_tools
+            ).strip()[:512]
+            if clean_tools:
+                record["last_turn_tools"] = clean_tools
         return record
 
     @property
