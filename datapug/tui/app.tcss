@@ -1,0 +1,1607 @@
+/* Theme-relative surfaces keep the workspace soft in light and dark palettes. */
+
+Screen {
+    background: $background;
+    layers: base overlay opening;
+}
+
+/* Keep the workspace visible outside popup menus and translucent dialogs. */
+QueryActions { background: transparent; }
+BranchCompareScreen, OrphanedReviewScreen, InitGitScreen { background: $background 60%; }
+
+Tooltip {
+    background: $panel;
+    max-width: 95vw;
+    color: $foreground;
+    border: round $primary 65%;
+    padding: 0 1;
+}
+
+/* Flat controls preserve the one-row toolbars without simulated bevels. */
+Button {
+    color: $foreground;
+    background: $surface;
+    border: round $foreground 18%;
+    text-style: none;
+}
+
+Button:hover {
+    background: $primary 16%;
+    border: round $primary 65%;
+    background-tint: $primary 8%;
+}
+
+Button.-active {
+    background: $primary 25%;
+    border: round $primary;
+    tint: transparent;
+}
+
+Button.-primary {
+    background: $primary 20%;
+    border: round $primary 65%;
+}
+
+Button.-success {
+    background: $success 18%;
+    border: round $success 65%;
+}
+
+Button.-warning {
+    background: $warning 18%;
+    border: round $warning 65%;
+}
+
+Button.-error {
+    background: $error 15%;
+    border: round $error 65%;
+}
+
+Button.-textual-compact {
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    border: none !important;
+}
+
+Button:focus {
+    text-style: bold underline;
+    background-tint: $primary 12%;
+}
+
+Button:disabled {
+    opacity: 55%;
+}
+
+#fn-ai {
+    background: $accent 20%;
+    color: $text;
+}
+
+#query-to-fn {
+    width: 1fr;
+    height: auto;
+    text-wrap: wrap;
+    background: $warning 20%;
+    color: $text;
+}
+
+#fn-ai:hover,
+#query-to-fn:hover {
+    background-tint: $foreground 8%;
+}
+
+/* Native Select geometry and keyboard handling stay with Textual. */
+Select > SelectCurrent {
+    background: $surface;
+    color: $foreground;
+    border: round $foreground 20%;
+    padding: 0 1;
+}
+
+SelectCurrent Static#label,
+SelectCurrent .arrow {
+    color: $text-muted;
+}
+
+SelectCurrent.-has-value Static#label {
+    color: $foreground;
+}
+
+Select:hover > SelectCurrent {
+    border: round $primary 60%;
+    background-tint: $primary 6%;
+}
+
+Select:focus > SelectCurrent,
+Select.-expanded > SelectCurrent {
+    border: round $primary;
+    background-tint: $primary 10%;
+}
+
+Select:focus SelectCurrent .arrow,
+Select.-expanded SelectCurrent .arrow {
+    color: $primary;
+}
+
+Select:disabled > SelectCurrent {
+    border: round $foreground 12%;
+    background-tint: transparent;
+}
+
+Select:disabled SelectCurrent Static#label,
+Select:disabled SelectCurrent .arrow {
+    color: $text-disabled;
+}
+
+Select > SelectOverlay,
+CommandPalette.editor-palette {
+    background: $surface;
+    color: $foreground;
+    border: round $primary 65%;
+    padding: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-size-vertical: 1;
+    scrollbar-background: $surface;
+    scrollbar-background-hover: $surface;
+    scrollbar-background-active: $surface;
+    scrollbar-color: $primary 35%;
+    scrollbar-color-hover: $primary 60%;
+    scrollbar-color-active: $primary;
+    scrollbar-corner-color: $surface;
+}
+
+Select > SelectOverlay {
+    max-height: 12;
+}
+
+Select > SelectOverlay:focus,
+CommandPalette.editor-palette:focus {
+    border: round $primary;
+    background-tint: transparent;
+}
+
+SelectOverlay > .option-list--option,
+CommandPalette.editor-palette > .option-list--option {
+    padding: 0 1;
+    color: $foreground;
+    text-style: none;
+}
+
+SelectOverlay > .option-list--option-hover,
+CommandPalette.editor-palette > .option-list--option-hover {
+    background: $primary 12%;
+    color: $foreground;
+    text-style: none;
+}
+
+SelectOverlay > .option-list--option-highlighted,
+SelectOverlay:focus > .option-list--option-highlighted,
+CommandPalette.editor-palette > .option-list--option-highlighted,
+CommandPalette.editor-palette:focus > .option-list--option-highlighted {
+    background: $primary 24%;
+    color: $foreground;
+    text-style: bold;
+}
+
+SelectOverlay > .option-list--option-disabled,
+CommandPalette.editor-palette > .option-list--option-disabled {
+    background: transparent;
+    color: $text-disabled;
+    text-style: dim;
+}
+
+SelectOverlay > .option-list--separator,
+CommandPalette.editor-palette > .option-list--separator {
+    color: $foreground 18%;
+}
+
+/* Center Textual's Ctrl+P system CommandPalette as a framed modal dialog. */
+CommandPalette.--textual-command-palette {
+    align: center middle;
+    background: $background 60%;
+}
+
+CommandPalette.--textual-command-palette:ansi {
+    background: transparent;
+}
+
+CommandPalette.--textual-command-palette > Vertical#--container {
+    width: 72;
+    max-width: 92%;
+    height: auto;
+    max-height: 90%;
+    margin: 0;
+    padding: 0;
+    border: round $primary;
+    background: $surface;
+    visibility: visible;
+}
+
+CommandPalette.--textual-command-palette #--input {
+    height: auto;
+    border: none;
+    padding: 0 1;
+    background: $surface;
+}
+
+CommandPalette.--textual-command-palette #--input.--list-visible {
+    border-bottom: solid $foreground 18%;
+}
+
+CommandPalette.--textual-command-palette SearchIcon {
+    margin: 0 1 0 0;
+    height: 1;
+    color: $primary;
+}
+
+CommandPalette.--textual-command-palette CommandInput,
+CommandPalette.--textual-command-palette CommandInput:focus {
+    border: none;
+    height: 1;
+    padding: 0;
+    background: transparent;
+    background-tint: 0%;
+}
+
+CommandPalette.--textual-command-palette #--results {
+    overlay: none;
+    height: auto;
+}
+
+CommandPalette.--textual-command-palette CommandList {
+    border: none;
+    height: auto;
+    max-height: 55vh;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+    scrollbar-background: $surface;
+    scrollbar-background-hover: $surface;
+    scrollbar-background-active: $surface;
+    scrollbar-color: $primary 35%;
+    scrollbar-color-hover: $primary 60%;
+    scrollbar-color-active: $primary;
+    scrollbar-corner-color: $surface;
+}
+
+CommandPalette.--textual-command-palette CommandList:focus {
+    border: none;
+}
+
+CommandPalette.--textual-command-palette CommandList > .option-list--option {
+    padding: 0 1;
+    color: $foreground;
+    text-style: bold;
+}
+
+CommandPalette.--textual-command-palette CommandList > .option-list--option-hover {
+    background: $primary 12%;
+    color: $foreground;
+}
+
+CommandPalette.--textual-command-palette CommandList > .option-list--option-highlighted {
+    background: $primary 24%;
+    color: $foreground;
+    text-style: bold;
+}
+
+CommandPalette.--textual-command-palette LoadingIndicator {
+    display: none;
+    border: none;
+    height: 1;
+}
+
+CommandPalette.--textual-command-palette LoadingIndicator.--visible {
+    display: block;
+}
+
+/* Accent the resting button's outline and label, not its rectangular backing. */
+Tabs {
+    height: 3;
+    background: $background;
+}
+
+Tabs Underline {
+    display: none;
+}
+
+Tabs Tab {
+    height: 3;
+    margin-right: 1;
+    padding: 0 1;
+    border: round $foreground 18%;
+    background: $panel;
+    color: $text-muted;
+}
+
+Tabs Tab:hover {
+    border: round $primary 60%;
+    color: $text;
+}
+
+Tabs Tab.-active, Tabs:focus Tab.-active {
+    border: round $primary;
+    background: $panel;
+    color: $foreground;
+    text-style: bold;
+}
+
+Tabs:focus Tab.-active {
+    text-style: bold underline;
+}
+
+Tabs Tab:disabled {
+    color: $text-disabled;
+    border: round $panel;
+}
+
+/* -- header ------------------------------------------------------------- */
+
+#query-header {
+    height: auto;
+    background: $panel;
+}
+
+#document-header {
+    height: 2; padding: 0 1; background: $panel;
+}
+#function-heading { display: none; width: 1fr; height: 1; color: $foreground; text-style: bold; }
+#document-header.narrow { layout: vertical; }
+#document-header.narrow #brand-tools { dock: left; align-vertical: bottom; }
+#document-header.narrow #brand-mark, #document-header.narrow #workspace-brand { display: none; }
+#document-header.narrow #page-pin-bar { width: 1fr; }
+#document-header.narrow #active-page-tab { width: 24; min-width: 24; max-width: 24; }
+#document-header.narrow #pinned-pages > .pinned-tab { width: 24; min-width: 24; max-width: 24; }
+#document-header.narrow #pinned-pages { max-width: 24; }
+/* GUARD: Never hide #tab-new (New query) in context-only mode — scratch pages must always stay reachable. */
+#document-header.context-only #dbt-close-file { visibility: hidden; }
+#document-header.single-line, #document-header.single-line #brand-tools,
+#document-header.single-line #page-pin-bar { height: 1; }
+#document-header.single-line #workspace-brand { display: none; }
+#document-header.single-line #show-sidebar { margin-top: 0; }
+#document-header.single-line #page-pin-bar .document-tab { border: none; }
+#body.short-native-output #editor-context #cursor-position { display: none !important; }
+#body.compact-workspace #editor-context Button { padding: 0; margin-right: 1; }
+#body.compact-workspace #editor-context.output-active #run-statement { visibility: hidden; width: 0; margin: 0; }
+
+#query-targets {
+    width: 52%; max-width: 90; height: 1; padding: 0 1;
+}
+
+#brand-tools { width: auto; height: 2; }
+.pane-opener { width: 3; min-width: 3; height: 1; padding: 0; background: $panel; color: $primary; }
+.pane-opener:hover, .pane-opener:focus { background: $primary 20%; }
+#show-sidebar { dock: right; margin-top: 1; }
+
+#brand-mark, #workspace-brand {
+    height: 1;
+    width: auto;
+    margin-right: 1;
+    text-style: bold;
+}
+
+#brand-mark { color: $primary; }
+#workspace-brand {
+    min-width: 0;
+    padding: 0;
+    border: none;
+    background: $panel;
+    color: $foreground;
+}
+#workspace-brand:hover, #workspace-brand:focus {
+    background: $primary 20%;
+    border: none;
+    color: $primary;
+}
+#brand-mark:hover { background: $primary 20%; }
+
+#query-targets Select {
+    height: 1;
+    width: 42%;
+    min-width: 16;
+    max-width: 42;
+}
+
+#source-version {
+    width: 1fr;
+    height: 1;
+    padding-right: 1;
+    color: $text-muted;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#query-targets SelectCurrent {
+    height: 1;
+    border: none !important;
+    padding: 0 1;
+}
+
+/* The picker lives on the last row. Keep its open menu above the trigger. */
+#query-targets SelectOverlay { constrain: none inflect; margin-bottom: 1; }
+
+#query-targets SelectCurrent Static {
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#source-select:focus SelectCurrent #label, #source-select.-expanded SelectCurrent #label {
+    color: $primary;
+    text-style: bold underline;
+}
+
+#editor-context { height: 1; align-horizontal: right; background: $surface; }
+#editor-context Button {
+    display: none; height: 1; width: auto; min-width: 0; padding: 0 1; line-pad: initial;
+}
+#run-key-hint { display: none; width: 100%; height: auto; padding: 0 1; color: $text-accent; background: $panel; }
+#body.compact-workspace #editor-context #cursor-position { width: 1fr; min-width: 0; }
+#body.compact-workspace #editor-context.output-active #cursor-position { display: none !important; }
+#body.compact-workspace #editor-context { align-horizontal: left; }
+#native-destination.quiet { height: 0; }
+#native-destination.quiet.context-only { height: 1; }
+#dbt-destination {
+    width: 1fr; min-width: 0; height: 1; padding: 0 1;
+    text-wrap: nowrap; text-overflow: ellipsis; color: $text-muted;
+}
+#dbt-destination.guarded-destination { background: $warning 12%; }
+#dbt-destination:hover, #compact-dbt-target:hover { background: $boost; text-style: underline; }
+#alias-origin {
+    display: none;
+    width: auto;
+    max-width: 50%;
+    height: 1;
+    padding: 0 1;
+    color: $text-accent;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+#body.medium-explorer #explorer-slot { max-width: 30%; }
+#body.wide-compare #explorer-slot { max-width: 24; }
+#body.compact-workspace #dbt-compile-split,
+#body.compact-workspace #editor-body { layout: vertical; }
+#body.compact-workspace #dbt-compiled-pane { border-left: none; border-top: solid $primary; }
+#body.compact-workspace #explorer-slot, #body.compact-workspace #assistant-slot {
+    width: 1fr !important;
+}
+#body.compact-workspace #result-tabs ContentTabs,
+#body.compact-workspace #result-tabs Tab,
+#output-slot.tight-output #result-tabs ContentTabs,
+#output-slot.tight-output #result-tabs Tab {
+    height: 1;
+    border: none;
+}
+#body.compact-workspace ResultsTable,
+#output-slot.tight-output ResultsTable { border: none; }
+#result-tabs TabPane { padding: 0; }
+
+
+/* -- body --------------------------------------------------------------- */
+
+#body {
+    height: 1fr;
+}
+
+.pane-controls {
+    height: 1;
+    background: $panel;
+}
+
+.pane-controls .pane-title {
+    width: 1fr;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+Button.pane-close {
+    width: 5;
+    min-width: 5;
+    height: 1;
+    padding: 0;
+    margin: 0;
+    color: $text-muted;
+}
+
+Button.pane-close:hover {
+    color: $error;
+}
+
+#explorer-slot {
+    width: 36;
+    min-width: 0;
+}
+
+#explorer-close { dock: right; width: 3; min-width: 3; line-pad: initial; }
+
+#schema-pane, #fn-list-pane {
+    width: 1fr;
+    height: 1fr;
+}
+
+#schema-pane Tree {
+    height: 1fr;
+    background: $surface;
+}
+
+#explorer-tabs, #explorer-tabs ContentSwitcher, #tab-schema, #tab-pages, #tab-functions, #tab-dbt {
+    height: 1fr;
+    padding: 0;
+}
+
+/* Label-width tabs keep both sidebars compact; narrower strips can scroll. */
+#explorer-slot ContentTabs, #sidebar-tabs { height: 2; }
+#explorer-slot ContentTabs Tab, #sidebar-tabs Tab {
+    height: 1;
+    padding: 0;
+    border: none;
+    margin: 0 0 0 1;
+}
+#explorer-slot ContentTabs Tab:first-child, #sidebar-tabs Tab:first-child { margin-left: 0; }
+#explorer-slot ContentTabs > #tabs-scroll, #sidebar-tabs > #tabs-scroll {
+    overflow: auto hidden;
+    scrollbar-size-horizontal: 1;
+}
+
+#problems-panel { display: none; }
+
+#page-actions {
+    height: 1;
+}
+
+#page-actions Button {
+    height: 1; width: 3; min-width: 0; padding: 0;
+}
+
+#page-search {
+    width: 1fr;
+    height: 1;
+    border: none;
+    padding: 0 1;
+    background: $panel;
+}
+
+#pages-list {
+    height: 1fr;
+    border: none;
+}
+
+#pages-hint {
+    height: auto;
+    padding: 0 1;
+    color: $text-muted;
+    background: $panel;
+}
+
+#work-bench {
+    width: 1fr;
+    min-width: 0;
+    layers: base overlay;
+}
+
+#editor-slot {
+    height: 1fr;
+    min-height: 0;
+    layers: base overlay;
+}
+
+#editor-empty {
+    display: none;
+    width: 1fr;
+    height: 1fr;
+    content-align: center middle;
+    background: $background;
+    color: $text-muted;
+}
+
+#output-slot {
+    height: 1fr;
+    min-height: 0;
+}
+
+#function-editor, #function-output {
+    display: none;
+}
+
+#function-editor, #function-output {
+    height: 1fr;
+    min-width: 0;
+}
+
+.pane-title {
+    height: 1;
+    padding: 0 1;
+    background: $panel;
+    color: $text-muted;
+    text-style: bold;
+}
+
+/* -- editor + palette --------------------------------------------------- */
+
+#dbt-compile-split { height: 1fr; layers: default overlay; }
+#editor-window { width: 1fr; height: 1fr; min-width: 0; }
+#editor-body { width: 1fr; height: 1fr; min-width: 0; }
+#dbt-compile-split.lineage-full > #editor-window { display: none !important; }
+#editor-window.in-graph {
+    layer: overlay;
+    position: absolute;
+    border: round $primary;
+    background: $surface;
+}
+#lineage-editor-header { display: none; }
+.lineage-floating-header {
+    height: 1;
+    background: $panel;
+    padding: 0 1;
+}
+.lineage-floating-title {
+    width: 1fr;
+    height: 1;
+    text-style: bold;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+.lineage-floating-badge {
+    width: auto;
+    height: 1;
+    margin-right: 1;
+    color: $text-muted;
+}
+.lineage-floating-header Button {
+    min-width: 0;
+    height: 1;
+    margin-left: 1;
+    padding: 0 1;
+}
+.lineage-floating-header Button.pane-close {
+    width: 3;
+    min-width: 3;
+    padding: 0;
+}
+#editor.diff-locked {
+    border-left: outer $warning;
+}
+#lineage-tab { display: none; width: 24; min-width: 24; max-width: 24; height: 2; padding: 0 0 0 1; }
+#lineage-tab Button { height: 1; min-width: 0; padding: 0; }
+#lineage-tab-open { width: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
+#lineage-tab.active-lineage-tab { border-bottom: solid $primary; }
+#page-pin-bar #active-page-tab.inactive-document-tab { border-bottom: solid $foreground 20%; }
+#lineage-tab-close { width: 3; color: $text-muted; }
+#lineage-tab-close:hover { color: $error; }
+
+#editor-pane {
+    height: 1fr;
+    width: 1fr;
+    min-width: 0;
+    layers: base overlay;
+}
+
+#page-pin-bar { width: 1fr; min-width: 0; height: 2; }
+#page-pin-bar Button { min-width: 0; width: auto; }
+#page-pin-bar #tab-new, #page-pin-bar #dbt-close-file { width: 3; height: 1; padding: 0; color: $text-muted; background: transparent; }
+/* Auto-width buttons already reserve a cell on each side of the label. */
+#page-pin-bar #tab-new { width: auto; min-width: 3; color: $text-accent; }
+#page-pin-bar #header-command {
+    width: auto; min-width: 2; height: 1; padding: 0; margin-left: 1;
+    color: $primary; background: $primary 14%; text-style: bold;
+}
+#page-pin-bar #header-command.compact-cmd { margin-left: 0; }
+#page-pin-bar #header-command:hover, #page-pin-bar #header-command:focus {
+    color: $foreground; background: $primary 28%; text-style: bold underline;
+}
+#workspace-links { width: auto; height: 1; margin-left: 1; }
+#workspace-links Button { min-width: 0; height: 1; width: auto; padding: 0; background: transparent; }
+#workspace-links Button:hover, #workspace-links Button:focus, #tab-new:hover, #tab-new:focus {
+    color: $primary; text-style: underline;
+}
+#page-pin-bar .document-tab {
+    height: 100%; padding: 0 1; background: $surface; color: $foreground;
+    border: none; border-bottom: solid $foreground 20%;
+}
+#page-pin-bar #active-page-tab { width: 30; min-width: 30; max-width: 30; padding: 0 0 0 1; border-bottom: solid $primary; }
+#page-title { width: 1fr; text-style: bold; text-wrap: nowrap; text-overflow: ellipsis; }
+#dbt-file-bar { width: 1fr; height: 1; }
+#pinned-pages { width: 1fr; min-width: 0; height: 100%; scrollbar-size-horizontal: 0; }
+#pinned-pages > .pinned-tab { width: 30; min-width: 30; max-width: 30; height: 100%; }
+#pinned-pages .pinned-page { width: 1fr; line-pad: initial; text-wrap: nowrap; text-overflow: ellipsis; }
+#pinned-pages .pinned-page-close { width: 3; padding: 0; line-pad: initial; color: $text-muted; }
+#pinned-pages .pinned-page-close:hover { color: $text-error; }
+#file-mark { width: 2; height: 1; color: $primary; }
+#dbt-file-path { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
+#dbt-file-state {
+    width: auto; max-width: 45%; height: 1; margin-left: 1;
+    color: $text-warning; text-wrap: nowrap; text-overflow: ellipsis;
+}
+#dbt-file-state.saved { color: $text-success; }
+#dbt-close-file:hover { color: $text-error; }
+#query-toolbar #dbt-view-controls Button.selected,
+#query-toolbar #git-diff-controls Button.selected { background: $primary 20%; color: $text-accent; text-style: bold; }
+#dbt-view-controls Button:focus,
+#git-diff-controls Button:focus { text-style: bold underline; }
+
+#refresh-schema, #schema-diff-baseline {
+    width: 1fr;
+    min-width: 0;
+}
+
+#schema-diff-baseline, #dbt-diff-baseline {
+    display: none;
+    width: 1fr;
+    min-width: 0;
+}
+
+#fn-actions {
+    height: 1;
+    background: $panel;
+}
+
+#fn-actions .pane-title {
+    width: 1fr;
+}
+
+#fn-actions Button {
+    height: 1;
+    min-width: 8;
+    margin: 0 1 0 0;
+}
+
+#fn-actions #fn-close {
+    width: 5;
+    min-width: 5;
+    margin: 0;
+}
+
+#page-details {
+    display: none;
+    height: auto;
+    padding: 0 1;
+    background: $panel;
+}
+
+#page-details-heading {
+    height: 1;
+}
+
+#page-details-heading .pane-title {
+    width: 1fr;
+}
+
+#page-details-heading Button {
+    min-width: 0;
+    margin-left: 1;
+}
+
+#page-details-heading #page-details-close {
+    width: 5;
+    min-width: 5;
+}
+
+#page-name {
+    height: 3;
+}
+
+#page-description {
+    height: 4;
+    border: round $foreground 18%;
+}
+
+#page-details-status {
+    height: 1;
+    color: $text-muted;
+}
+
+#editor {
+    height: 1fr;
+    border: none;
+    background: $surface;
+}
+
+CommandPalette.editor-palette {
+    layer: overlay;
+    position: absolute;
+    /* The palette re-places itself under the caret on every keystroke; these
+       are only the values it starts from and the shape it keeps. */
+    offset: 1 2;
+    width: 86;
+    max-height: 12;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    display: none;
+}
+
+CommandPalette.editor-palette.open {
+    display: block;
+}
+
+.completion-details {
+    layer: overlay;
+    position: absolute;
+    display: none;
+    background: $surface;
+    color: $foreground;
+    border: round $primary 65%;
+    padding: 0 1;
+    max-height: 8;
+    overflow-y: auto;
+    text-wrap: wrap;
+}
+
+#history-preview {
+    layer: overlay;
+    position: absolute;
+    display: none;
+    width: 68;
+    height: 12;
+    border: round $primary;
+    padding: 0 1;
+    background: $panel;
+    color: $text;
+    overflow: hidden hidden;
+    text-wrap: nowrap;
+}
+
+/* -- results ------------------------------------------------------------ */
+
+#result-tabs, #result-tabs ContentSwitcher, #result-tabs TabPane {
+    height: 1fr;
+}
+
+/* The title shares the drag surface; the commands remain independent click targets. */
+#output-controls, #output-controls .pane-title {
+    background: transparent;
+}
+
+#output-controls .pane-title {
+    width: auto;
+    padding: 0 1;
+}
+
+/* GUARD: Keep #output-splitter-grip transparent and flexible (1fr) inside #editor-splitter
+ * so results resizing stays grab-friendly across every workbench width and theme. */
+#output-splitter-grip {
+    display: none;
+    width: 1fr;
+    min-width: 0;
+    height: 1;
+    margin-right: 1;
+    background: transparent;
+    hatch: horizontal $foreground 65%;
+}
+
+#results-actions {
+    height: 1;
+    width: auto;
+}
+
+#result-pager {
+    display: none;
+    height: 1;
+    padding: 0 1;
+}
+
+#result-page-number {
+    width: auto;
+    height: 1;
+    margin-right: 1;
+}
+
+#result-pager Button {
+    width: auto;
+    min-width: 0;
+    margin-right: 1;
+}
+
+#results-table {
+    height: 1fr;
+}
+
+.data-error, #results-error {
+    height: auto;
+    padding: 0 1;
+    color: $text-error;
+    text-style: bold;
+}
+
+#results-error {
+    display: none;
+}
+
+#results-error.error {
+    display: block;
+}
+
+#results-status {
+    height: 1;
+    padding: 0 1;
+    background: $panel;
+    color: $text-muted;
+}
+
+#tab-results.awaiting-result #results-table { border: none; }
+#tab-results.awaiting-result #results-status {
+    dock: top;
+    margin-top: 1;
+    background: transparent;
+}
+
+#output-controls Button {
+    width: auto;
+    min-width: 0;
+    line-pad: initial;
+    padding: 0;
+    margin: 0 1 0 0;
+}
+
+#output-controls .pane-close {
+    width: 4;
+    margin: 0;
+}
+
+.data-table {
+    height: 1fr;
+}
+
+.data-status {
+    height: 1;
+    padding: 0 1;
+    background: $panel;
+    color: $text-muted;
+}
+
+#sql-text {
+    height: 1fr;
+    border: none;
+    background: $surface;
+}
+
+#history-table {
+    height: 1fr;
+}
+
+/* -- footer ------------------------------------------------------------- */
+
+#native-destination {
+    width: 100%; height: 1; padding: 0 1; background: $surface;
+    color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis;
+}
+#native-destination.guarded-destination { background: $warning 12%; }
+
+#footer {
+    height: 1;
+    background: $panel;
+}
+
+#cursor-position { width: auto; max-width: 36%; height: 1; padding: 0 1; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
+#git-status { width: auto; max-width: 24%; min-width: 0; padding: 0 1; }
+#git-status.git-warning { color: $text-warning; }
+
+#status {
+    width: 1fr;
+    height: 1;
+    padding: 0 1;
+    color: $foreground;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+/* -- add-source modal --------------------------------------------------- */
+
+AddSourceModal {
+    align: center middle;
+    background: $background 60%;
+}
+
+#add-source {
+    width: 74;
+    max-height: 90%;
+    padding: 1 2;
+    background: $surface;
+    border: round $accent;
+}
+
+#add-source-title {
+    text-style: bold;
+    color: $accent;
+}
+
+#add-source-note {
+    color: $text-muted;
+    padding: 0 0 1 0;
+}
+
+#postgres-fields, #parquet-fields, #d1-fields {
+    height: auto;
+}
+
+#add-source .field-label {
+    padding: 1 0 0 0;
+    color: $text-muted;
+}
+
+#add-source-message {
+    height: auto;
+    padding: 1 0 0 0;
+    color: $text-muted;
+}
+
+#add-source-message.error {
+    color: $error;
+}
+
+#add-source-buttons {
+    dock: bottom;
+    background: $surface;
+    height: auto;
+    padding: 1 0 0 0;
+}
+
+#add-source-buttons Button {
+    margin: 0 1 0 0;
+}
+
+/* -- settings ----------------------------------------------------------- */
+
+SettingsScreen {
+    align: center middle;
+    background: $background;
+}
+
+#settings {
+    width: 100%;
+    height: 100%;
+    padding: 1 2;
+}
+
+#settings-title {
+    height: 1;
+    text-style: bold;
+    color: $accent;
+}
+
+#settings-workspace {
+    height: 1fr;
+    margin-top: 1;
+}
+
+#settings-sidebar-pane {
+    width: 26;
+    max-width: 35%;
+    height: 1fr;
+    padding-right: 1;
+    border-right: solid $foreground 18%;
+}
+
+#settings-nav-title {
+    height: 1;
+    padding-left: 1;
+    margin-bottom: 1;
+    color: $text-muted;
+}
+
+#settings-sidebar {
+    height: 1fr;
+    background: $background;
+    border: none;
+}
+
+#settings-content {
+    width: 1fr;
+    min-width: 0;
+    height: 1fr;
+    padding-left: 2;
+}
+
+#settings-heading {
+    height: auto;
+    text-style: bold;
+    color: $accent;
+}
+
+#settings-description {
+    height: auto;
+    margin: 1 0;
+    color: $text-muted;
+}
+
+#workspace-dbt-setting { height: 3; align: left middle; }
+#workspace-dbt-label { width: auto; height: 1; margin-right: 2; }
+
+#formatting-settings Select.-textual-compact > SelectCurrent { border: none; }
+#export-format > SelectCurrent { height: 1; border: none !important; padding: 0 1; background: $panel; }
+
+#settings-menu {
+    height: 1fr;
+    background: $surface;
+    border: round $foreground 18%;
+}
+
+#settings-menu:focus {
+    border: round $accent;
+}
+
+#settings-hint {
+    height: auto;
+    padding: 1 0 0 0;
+    color: $text-muted;
+}
+
+/* -- function library (\\fn) -------------------------------------------- */
+
+#fn-list {
+    height: 1fr;
+    background: $surface;
+    border: none;
+}
+
+#fn-param-guide {
+    height: 40%;
+    min-height: 0;
+    padding: 1;
+    background: $panel;
+    color: $text-muted;
+}
+
+#fn-param-guide .guide-title {
+    color: $accent;
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+
+#fn-editor {
+    width: 1fr;
+    height: 1fr;
+    padding: 0;
+}
+
+#fn-editor .field-label {
+    padding: 0;
+    color: $text-muted;
+}
+
+.fn-field {
+    height: 1;
+}
+
+.fn-field Static {
+    width: 15;
+    color: $text-muted;
+}
+
+.fn-field Input {
+    width: 1fr;
+    height: 1;
+    border: none;
+    padding: 0 1;
+}
+
+#fn-status {
+    height: auto;
+    max-height: 3;
+    color: $text-muted;
+}
+
+#fn-status.error {
+    color: $error;
+}
+
+#fn-body-pane {
+    /* Last row of the form: grows to fill whatever the fixed fields leave. */
+    height: 1fr;
+    min-height: 4;
+    layers: base overlay;
+}
+
+#fn-body {
+    height: 1fr;
+    background: $surface;
+    border: round $foreground 18%;
+}
+
+#fn-buttons {
+    height: auto;
+    padding: 0;
+}
+
+#fn-buttons Button {
+    height: 1;
+    min-width: 6;
+    width: 1fr;
+    margin: 0 1 0 0;
+}
+
+#fn-grid {
+    height: 1fr;
+    min-height: 0;
+}
+
+/* -- right sidebar ------------------------------------------------------ */
+
+/* The first layout must not reserve space for a closed conversation. */
+#assistant-slot, #ai-splitter { display: none; }
+
+#assistant-slot {
+    width: 44;
+    min-width: 0;
+    height: 1fr;
+    padding: 0 1;
+    background: $surface;
+}
+
+#assistant-controls {
+    dock: top;
+    height: auto;
+}
+
+#sidebar-tabs { width: 1fr; }
+#assistant-close { width: 3; min-width: 3; }
+#compact-dbt-target { display: none; height: 1; padding: 0 1; background: $surface; color: $text-muted; text-wrap: nowrap; text-overflow: ellipsis; }
+#compact-dbt-target.guarded-destination { background: $warning 12%; }
+
+AIPanel {
+    min-width: 0;
+    width: 1fr;
+    height: 1fr;
+}
+
+AIPanel #ai-target {
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    color: $text-accent;
+}
+
+AIPanel #ai-review {
+    height: 1fr;
+}
+
+AIPanel #ai-conversation {
+    height: 1fr;
+    min-height: 3;
+}
+
+AIPanel #ai-transcript {
+    height: auto;
+}
+
+AIPanel #ai-status {
+    height: auto;
+    color: $text-muted;
+    margin: 0;
+}
+
+AIPanel #ai-activity {
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+    color: $text-accent;
+}
+
+AIPanel #ai-stream-box {
+    display: none;
+    height: auto;
+    max-height: 7;
+    border-left: solid $accent 50%;
+    padding: 0 1;
+    margin: 0;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+}
+
+AIPanel #ai-stream {
+    height: auto;
+    color: $text-muted;
+}
+
+AIPanel #ai-activity-toggle { width: auto; max-width: 14; }
+
+AIPanel #ai-question {
+    display: none;
+    height: auto;
+    margin-top: 0;
+    padding: 0 1;
+    border: round $accent;
+    background: $panel;
+}
+
+AIPanel #ai-question-text {
+    height: auto;
+    margin: 0;
+    text-style: bold;
+}
+
+AIPanel #ai-question-options {
+    height: auto;
+    min-height: 1;
+    max-height: 7;
+    border: none;
+    background: $panel;
+}
+
+AIPanel #ai-question-other {
+    height: 3;
+    margin-top: 0;
+}
+
+AIPanel #ai-question-hint {
+    height: auto;
+    color: $text-muted;
+}
+
+AIPanel #ai-question-submit {
+    height: 1;
+    margin-top: 0;
+}
+
+AIPanel #ai-review-files {
+    display: none;
+    border: none;
+    padding: 0 1;
+    background: $panel;
+    max-height: 5;
+}
+
+AIPanel #ai-input {
+    height: 20%;
+    min-height: 3;
+    max-height: 7;
+    padding: 0 1;
+    border: round $foreground 18%;
+    margin-top: 0;
+}
+
+AIPanel .ai-buttons {
+    height: 1;
+}
+
+AIPanel Button {
+    min-width: 6;
+    width: 1fr;
+    padding: 0;
+}
+
+AIPanel #conversation-new { width: 3; min-width: 3; }
+
+
+/* -- AI diagnostic snapshot --------------------------------------------- */
+
+AIDiagnosticsScreen {
+    background: $background;
+}
+
+#ai-log-screen {
+    width: 100%;
+    height: 100%;
+    padding: 1 2;
+}
+
+#ai-log-notice {
+    height: auto;
+    color: $text-muted;
+    margin-bottom: 1;
+}
+
+#ai-log-text {
+    height: 1fr;
+    border: round $accent;
+}
+
+#ai-log-buttons {
+    height: 3;
+}
+
+#ai-log-buttons Button {
+    margin-right: 1;
+}
+
+/* -- independently running AI conversations ----------------------------- */
+
+ConversationTabs {
+    height: 2;
+    min-width: 0;
+    width: 1fr;
+    background: $panel;
+    align-vertical: middle;
+}
+
+ConversationTabs #conversation-strip {
+    width: 1fr;
+    min-width: 1;
+    height: 2;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-size-horizontal: 1;
+}
+
+ConversationTab {
+    width: auto;
+    min-width: 8;
+    max-width: 28;
+    height: 1;
+    margin-right: 1;
+}
+
+ConversationTab.selected {
+    background: $primary 16%;
+}
+
+ConversationTab.selected .conversation-select { text-style: bold underline; }
+
+ConversationTabs Button {
+    height: 1;
+    min-width: 3;
+    width: auto;
+    padding: 0 1;
+}
+
+ConversationTab .conversation-select {
+    width: auto;
+    min-width: 5;
+    max-width: 25;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
+}
+
+ConversationTab .conversation-close {
+    width: 3;
+    padding: 0;
+}
+
+ConversationTabs .conversation--busy {
+    color: $accent;
+    text-style: bold;
+}
+
+ConversationTabs .conversation--ready {
+    color: $success;
+}
+
+ConversationTabs .conversation--seen {
+    color: $text-muted;
+}
+
+ConversationTabs .conversation--error {
+    color: $error;
+}
+
+ConversationTabs .conversation--cancelled {
+    color: $warning;
+}
+
+ConversationHistory {
+    align: center middle;
+    background: $background 70%;
+}
+
+#conversation-history-dialog {
+    width: 85%;
+    max-width: 90;
+    height: 80%;
+    padding: 1;
+    border: round $primary;
+    background: $panel;
+}
+
+#conversation-history-dialog > Static {
+    height: auto;
+}
+
+#conversation-history-list {
+    height: 1fr;
+}
+
+#conversation-history-actions {
+    height: 2;
+}
+
+#conversation-history-actions Button {
+    min-width: 4;
+    width: 1fr;
+    padding: 0;
+}
+
+/* Textual sets this class on App when the theme changes, including mid-session. */
+$workbench-result: #121317;
+$workbench-edge: #2d3035;
+$workbench-gutter: #8d929d;
+$workbench-selection: #334c54;
+
+App.-theme-datapug-dark {
+    .pane-title { color: $foreground; text-style: none; }
+    #footer { background: #16171a; }
+
+    #editor, #fn-body { background: $background; }
+    #schema-tree, #dbt-tree {
+        & > .tree--guides { color: $border; }
+        & > .tree--cursor { color: $foreground; background: $workbench-edge; }
+        &:focus > .tree--cursor { color: $primary; background: $workbench-selection; text-style: bold; }
+    }
+    #query-toolbar, #query-toolbar Button { background: $surface; }
+    #output-controls Button { background: $panel; }
+    #query-toolbar #run-split Button { color: $primary; background: $workbench-selection; text-style: bold; }
+    #query-toolbar #run-split Button.-warning { color: $warning; background: $warning 15%; }
+    #query-toolbar #run-split Button:focus { text-style: bold underline; }
+
+    Tabs { height: 2; background: $panel; }
+    Tabs Tab, Tabs Tab:hover, Tabs Tab:disabled, Tabs Tab.-active, Tabs:focus Tab.-active {
+        height: 1; border: none; background: $panel;
+    }
+    Tabs Tab.-active { color: $primary; text-style: bold; }
+    Tabs:focus Tab.-active { color: $foreground; text-style: bold underline; }
+    Tabs Underline { display: block; }
+    Tabs Underline > .underline--bar { color: $primary; background: $workbench-edge; }
+    /* Compact and tight results only have space for the label, not a second row for the rule. */
+    #body.compact-workspace #result-tabs Underline,
+    #output-slot.tight-output #result-tabs Underline { display: none; }
+    #body.compact-workspace #result-tabs Tab.-active,
+    #output-slot.tight-output #result-tabs Tab.-active { text-style: bold underline; }
+
+    PaneSplitter { background: $surface; hatch: vertical $border; }
+    PaneSplitter.horizontal { background: $panel; hatch: horizontal $border; }
+    PaneSplitter:hover, PaneSplitter:focus, PaneSplitter.dragging { hatch: vertical $primary; }
+    PaneSplitter.horizontal:hover, PaneSplitter.horizontal:focus, PaneSplitter.horizontal.dragging {
+        hatch: horizontal $primary;
+    }
+    /* GUARD: Keep #output-splitter-grip transparent and flexible (1fr) inside #editor-splitter
+ * so results resizing stays grab-friendly across every workbench width and theme. */
+#output-splitter-grip { hatch: horizontal $border; }
+    #editor-splitter:hover #output-splitter-grip,
+    #editor-splitter:focus #output-splitter-grip,
+    #editor-splitter.dragging /* GUARD: Keep #output-splitter-grip transparent and flexible (1fr) inside #editor-splitter
+ * so results resizing stays grab-friendly across every workbench width and theme. */
+#output-splitter-grip {
+        hatch: horizontal $primary;
+    }
+    #editor-splitter:focus .pane-title, #editor-splitter.dragging .pane-title { color: $primary; }
+    #dbt-compiled-pane { border-left: solid $workbench-edge; }
+    #body.compact-workspace #dbt-compiled-pane { border-left: none; border-top: solid $workbench-edge; }
+
+    TextArea {
+        & .text-area--gutter { color: $workbench-gutter; }
+        & .text-area--cursor-gutter { color: $primary; background: $panel; }
+        & .text-area--cursor-line { background: $panel; }
+        & .text-area--cursor { color: $background; background: $primary; text-style: none; }
+        &.-read-only .text-area--cursor { color: $background; background: $warning; }
+        & .text-area--selection { color: $foreground; background: $workbench-selection; }
+        & .text-area--matching-bracket { color: $primary; background: $workbench-edge; text-style: bold underline; }
+    }
+    QueryTextArea {
+        & .query--keyword { color: $secondary; text-style: none; }
+        & .query--string { color: #e6c49c; }
+        & .query--number { color: $foreground; }
+        & .query--table { color: #c1d4c6; text-style: none; }
+        & .query--function { color: $primary; text-style: bold; }
+        & .query--comment { color: $workbench-gutter; text-style: italic; }
+        & .query--operator { color: #c2c9d3; }
+        & .query--punctuation { color: $text-muted; }
+        & .query--parameter { color: #dbc7d3; text-style: italic; }
+        & .query--datatype { color: $secondary; text-style: italic; }
+        & .query--warning { color: $warning; background: #352d25; }
+        & .query--failed-statement { color: $foreground; background: #352d25; }
+        & .query--error, & .query--run-error { color: $error; background: #39272c; }
+    }
+
+    #output-slot, #dbt-compiled-sql, DataTable { background: $workbench-result; }
+    DataTable {
+        &:focus { background-tint: transparent; }
+        & > .datatable--header, & > .datatable--fixed {
+            color: $text-muted; background: $panel; text-style: none;
+        }
+        &:focus > .datatable--header { background-tint: transparent; }
+        & > .datatable--even-row { background: $workbench-result; }
+        & > .datatable--odd-row { background: #16171a; }
+        & > .datatable--header-cursor, & > .datatable--fixed-cursor, & > .datatable--cursor {
+            color: $foreground; background: $workbench-edge;
+        }
+        &:focus > .datatable--header-cursor, &:focus > .datatable--fixed-cursor, &:focus > .datatable--cursor {
+            color: $background; background: $primary; text-style: bold;
+        }
+    }
+    ResultsTable {
+        border-title-color: $text-muted;
+        border-subtitle-color: $text-muted;
+        & > .results--selected-row { color: $foreground; background: $workbench-selection; }
+    }
+}

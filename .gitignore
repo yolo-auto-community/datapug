@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+# Local credentials and application state must never be published.
+.env
+.env.*
+.datapug/
+/.wrangler/
+# Keep private state left by earlier checkouts ignored too.
+.p*tui/
+/memory.json*
+/settings.json*
+/workspace.json*
+
+# User result exports; checked-in fixtures live under tests/.
+/*.csv
+.smoke/
+dist/

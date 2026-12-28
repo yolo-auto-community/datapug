@@ -1,0 +1,2 @@
+# Keep source text LF on every platform; leave binary files untouched.
+* text=auto eol=lf

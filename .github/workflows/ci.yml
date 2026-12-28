@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    outputs:
+      tested_sha:
+        description: Commit that passed the native PostgreSQL integration job
+        value: ${{ jobs.postgres.outputs.tested_sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  verified:
+    name: Full suite verified
+    needs: [default, postgres, windows]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "$PASSED" = true
+        env:
+          PASSED: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+
+  default:
+    name: Default tests (${{ matrix.worker }}/20)
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.13"
+      - run: uv sync --locked
+      - name: Check package types with Pyright
+        if: matrix.worker == 1
+        run: uv run --locked pyright datapug packages/datapug-dbt/datapug_dbt tests/test_ai_client.py
+      - name: Run this worker's default tests
+        env:
+          DATAPUG_TEST_SHARD: ${{ matrix.worker }}/${{ strategy.job-total }}
+        run: uv run --locked pytest -q --durations=10
+
+  postgres:
+    name: Native PostgreSQL integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      tested_sha: ${{ steps.tested.outputs.sha }}
+    env:
+      DATAPUG_POSTGRES_PASSWORD: ci-only-password
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.13"
+      - run: uv sync --locked
+      - name: Start the isolated PostgreSQL service
+        run: docker compose up -d --build --wait --wait-timeout 60
+      - name: Verify the running PostgreSQL baseline
+        run: |
+          version=$(docker compose exec -T postgres psql -XAt -U datapug -d datapug -c 'SHOW server_version_num')
+          echo "Running PostgreSQL server_version_num=$version"
+          test "$version" = 180007
+      - name: Run the PostgreSQL-focused tests
+        env:
+          DATAPUG_TEST_POSTGRES_DSN: postgresql://datapug:ci-only-password@127.0.0.1:55434/datapug?sslmode=disable
+        run: uv run --locked pytest -q -m postgres
+      - name: Record the tested commit
+        id: tested
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Remove the isolated PostgreSQL service
+        if: always()
+        run: docker compose down --volumes
+
+  windows:
+    name: Windows project moves and workspace locks
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.13"
+      - run: uv sync --locked
+      - run: >-
+          uv run --locked pytest -q
+          tests/test_dbt_move.py tests/test_workspace_writers.py
+          tests/test_shadow_git.py tests/test_lineage_diff_and_selector.py
+          tests/test_dev_cleanup.py
+      - name: Prepare the pinned SQLite dbt tool
+        run: >-
+          uv run --locked python -c "import subprocess; from datapug_dbt.pagila_sqlite import SQLITE_UV_ARGS;
+          subprocess.run(['uv', *SQLITE_UV_ARGS, '--version'], check=True)"
+      - name: Build the SQLite starter and run an editor test
+        env:
+          DATAPUG_TEST_SQLITE_DBT: '1'
+          UV_OFFLINE: '1'
+        run: >-
+          uv run --locked pytest -q
+          tests/test_pagila_sqlite_project.py::test_sqlite_pagila_preview_and_reviewed_build
+          tests/test_pagila_sqlite_menu.py::test_opened_sqlite_project_runs_query_and_test_file
