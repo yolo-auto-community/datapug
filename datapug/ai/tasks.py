@@ -176,8 +176,11 @@ def build_append_system_prompt(envelope: TaskEnvelope) -> str:
             "- `dbt_impact`: downstream blast radius, breaking column changes, and optimal `dbt build --select` selector.\n"
             "- `dbt_compile_sql`: fast offline Jinja rendering for models or snippets.\n"
             "- `dbt_find_references`: graph-verified references across SQL, tests, and YAML.\n"
+            "- `dbt_project_health`: 1-call offline project-wide audit (broken refs, untested models, join fanout risks, missing docs, orphan models).\n"
+            "- `dbt_investigate_failure`: 1-call root-cause failure diagnosis (failed test SQL, error detail, upstream models, live fanout/diagnostic scan).\n"
+            "- `dbt_plan_rename`: graph- and AST-verified preview plan for renaming a model or output column across SQL, tests, YAML, and exposures.\n"
             "- `dbt_recent_runs`: recent Runs panel results and compiled SQL of failed tests.\n"
-            "- `dbt_run_command`: run target-guarded `dbt compile/run/build/test/show/seed/snapshot` with DataPug's exact runtime/target, returning structured per-node pass/fail results and compiled failed-test SQL while updating the IDE's Runs panel."
+            "- `dbt_run_command`: run target-guarded `dbt compile/run/build/test/show/seed/snapshot` with DataPug's exact runtime/target, returning structured per-node pass/fail results and compiled failed-test SQL while publishing directly into DataPug's Runs panel and refreshing badges/manifest."
         )
         if envelope.dbt_cli_hint:
             parts.append(f"If you run dbt via `bash` instead of `dbt_run_command`, use: {envelope.dbt_cli_hint}")
@@ -325,6 +328,14 @@ def build_turn_context(
     if envelope.diagnostic_context:
         sections.append("<untrusted-diagnostic>\n" + envelope.diagnostic_context + "\n</untrusted-diagnostic>")
     return "\n\n".join(sections)
+
+
+def build_dynamic_skill_block(skill_name: str) -> str:
+    """Format a compact per-turn skill switch block for warm OMP workers."""
+    skill = load_skill(skill_name)
+    if skill is None:
+        return ""
+    return f'<active-skill name="{skill.name}">\n{skill.body}\n</active-skill>'
 
 
 def compose_turn_prompt(user_prompt: str, context_block: str) -> str:

@@ -6060,6 +6060,21 @@ class DataPugApp(App):
             settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
             self._show_dbt_run(lambda _: _dbt_sym("prepare_dbt_run")(home, "", "", settings, "debug", runtime_path=runtime), debug=True)
 
+    def run_dbt_select_build(self, select: str, *, label: str = "Build AI changes") -> None:
+        """Dispatch a target-guarded `dbt build --select ...` into RunsPanel from AI change review."""
+        selector = select.strip()
+        if not selector or not self._dbt_action_allowed(label) or not (home := self.session.dbt_project_dir):
+            return
+        self._flush_workspace()
+        settings, runtime = self.session.dbt_target_settings(home), self.session.dbt_runtime_path
+        self._launch_dbt(
+            lambda values: _dbt_sym("prepare_dbt_run")(
+                home, "", "", settings, "build-selection", select=selector,
+                runtime_path=runtime, vars_override=values,
+            ),
+            label=label,
+        )
+
     def action_dbt_selection(self, *, once: Any | None = None) -> None:
         if not self._dbt_action_allowed("Run dbt selection") or not (home := self.session.dbt_project_dir):
             return

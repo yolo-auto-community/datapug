@@ -29,10 +29,10 @@ DbtModelCommand = Literal[
     "run-with-deps", "run-with-descendants", "run-with-both",
 ]
 MODEL_RUN_SCOPES: dict[str, str] = {
-    "run": "Run model",
+    "run": "This model only",
     "run-with-deps": "Model + predecessors (ancestors)",
     "run-with-descendants": "Model + successors (descendants)",
-    "run-with-both": "Model + predecessors & successors",
+    "run-with-both": "Model + ancestors and descendants",
 }
 
 

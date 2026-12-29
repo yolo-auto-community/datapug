@@ -39,8 +39,9 @@ DataPug checks for [updates](docs/install.md#upgrade-datapug) on startup. To ins
 | See where a model or column gets its data | [Trace lineage, step by step](docs/lineage.md) |
 | Check what depends on a model before editing it | [Review the impact of a change](docs/lineage.md#review-the-impact-of-a-change) |
 | Find where a failing key was lost or duplicated | [Investigate a failed test](docs/investigate-tests.md) · [Watch the walkthrough](assets/investigate-order-grain.gif) |
+| Work with the dbt-native AI assistant | [AI assistant & dbt tools](docs/ai.md): **Ctrl+J** opens chat, **Alt+Z** widens it, `/` opens dbt slash commands (`/fix`, `/test`, `/impact`, `/review`, `/health`, `/rename`), and `@` mentions any dbt model/source/macro. |
 | Run SQL | [Run a query](docs/sql.md#run-a-query): **Ctrl+Enter** runs the selection or script. **Ctrl+Shift+Enter** invokes the selected toolbar action. Use `\run-statement` for only the statement at the caret. |
-| Find a shortcut or use a small terminal | [Workspace and keys](docs/workspace.md) |
+| Find a shortcut or use a small terminal | [Workspace and keys](docs/workspace.md) · **Ctrl+P** opens the centered Command Palette. |
 
 For installation, dbt editing, AI, and settings, see the [user guide](GUIDE.md).
 

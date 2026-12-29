@@ -73,7 +73,7 @@ class ScriptedOmpTransport:
         elif ft == "set_host_tools":
             self.host_tools = list(frame.get("tools") or [])
             await self.push({"id": fid, "type": "response", "command": ft, "success": True, "data": {}})
-        elif ft in {"set_event_filter", "set_thinking_level", "set_model", "new_session", "open_session"}:
+        elif ft in {"set_event_filter", "set_thinking_level", "set_model", "new_session", "open_session", "compact"}:
             await self.push({"id": fid, "type": "response", "command": ft, "success": True, "data": {}})
         elif ft == "get_available_thinking_levels":
             await self.push({

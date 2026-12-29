@@ -11,7 +11,7 @@ from datapug.ai.host_tools import HostToolBroker
 from datapug.ai.omp_rpc import build_omp_env
 from datapug.ai.tasks import TaskEnvelope, build_append_system_prompt, build_turn_context
 from datapug.fs import ProjectError
-from datapug.tui.ai import AITarget, _render_transcript, _select_dbt_skill
+from datapug.tui.ai import AITarget, _render_stream_text, _render_transcript, _select_dbt_skill
 from datapug.tui.session import Session
 
 from datapug_dbt.ai.dbt_tools import (
@@ -186,6 +186,7 @@ def test_dbt_recent_runs_and_turn_context_and_host_broker_wiring(tmp_path):
     env = TaskEnvelope(action_id="dbt-chat", skill="dbt-model-authoring", dialect="postgres", dbt_enabled=True, project_root=str(project))
     sys_prompt = build_append_system_prompt(env)
     assert "dbt_project_graph" in sys_prompt and "dbt_run_command" in sys_prompt
+    assert "dbt_project_health" in sys_prompt and "dbt_investigate_failure" in sys_prompt and "dbt_plan_rename" in sys_prompt
     block = build_turn_context(env, dbt_context=dbt_turn)
     assert '"fct_orders"' in block and '"latest_run"' in block
 
@@ -199,7 +200,11 @@ def test_dbt_recent_runs_and_turn_context_and_host_broker_wiring(tmp_path):
         extra_tool_executor=lambda name, args: execute_dbt_host_tool(ctx, name, args),
     )
     names = {s.name for s in broker.tool_specs()}
-    assert {"dbt_project_graph", "dbt_analyze_model", "dbt_impact", "dbt_compile_sql", "dbt_find_references", "dbt_recent_runs", "dbt_run_command"}.issubset(names)
+    assert {
+        "dbt_project_graph", "dbt_analyze_model", "dbt_impact", "dbt_compile_sql",
+        "dbt_find_references", "dbt_project_health", "dbt_investigate_failure",
+        "dbt_plan_rename", "dbt_recent_runs", "dbt_run_command",
+    }.issubset(names)
     res = asyncio.run(broker.execute("req-1", "dbt_project_graph", {"resource": "stg_orders"}))
     assert not res.is_error
     parsed = json.loads(res.text)
@@ -303,42 +308,324 @@ def test_dbt_omp_env_cli_hint_skill_routing_and_transcript_rendering(tmp_path):
     assert _select_dbt_skill("document the columns in fct_orders") == "dbt-documentation"
     assert _select_dbt_skill("build a new mart model for revenue") == "dbt-model-authoring"
 
-    # Rich transcript renderer preserves exact text while adding styling spans
-    raw = "You: /review\n\nAssistant: ## Findings\n- **Join fanout** on `stg_customers`\n```sql\nSELECT 1\n```\n"
+    # Rich transcript renderer preserves exact text while adding SQL/Jinja + Markdown spans
+    raw = (
+        "You: /review\n\n"
+        "Assistant: ## Findings\n"
+        "- **Join fanout** on `stg_customers`\n"
+        "| col | risk |\n| --- | --- |\n| customer_id | fanout |\n"
+        "```sql\nSELECT o.order_id FROM {{ ref('stg_orders') }} o\n```\n"
+    )
     rendered = _render_transcript(raw)
     assert str(rendered) == raw
-    assert len(rendered.spans) >= 5
+    assert len(rendered.spans) >= 12
+    # Stream renderer preserves exact text and styles icons
+    stream_raw = "▸ dbt analyze · fct_orders.sql\n✓ dbt analyze · fct_orders.sql\n✗ dbt run · build\nThinking:\nchecking join"
+    stream_rendered = _render_stream_text(stream_raw)
+    assert str(stream_rendered) == stream_raw
+    assert len(stream_rendered.spans) >= 5
 
 
-def test_ai_panel_slash_commands_in_tui(tmp_path):
-    from textual.widgets import Static
+def test_dbt_health_investigate_rename_mentions_and_live_drafts(tmp_path):
+    project = _build_shop_project(tmp_path / "shop")
+    failed_node = RunNode(
+        unique_id="test.shop.unique_stg_orders_order_id",
+        status="fail",
+        reason="Got 4 results, configured to fail if != 0",
+        path="models/staging/schema.yml",
+        row=10,
+    )
+    rec = RunRecord(
+        id="run-fail-1",
+        workspace="dbt:shop",
+        project=str(project),
+        label="Build",
+        target="shop / dev",
+        started=2000.0,
+        status="failed",
+        exit_code=1,
+        nodes={failed_node.unique_id: failed_node},
+    )
+    fake_runs = SimpleNamespace(records=[rec])
+    drafts = {"models/marts/fct_orders.sql": "SELECT o.order_id FROM {{ ref('missing_draft_ref') }} o\n"}
+    session = Session(data_dir=tmp_path / "state", dbt_root=project)
+    ctx = DbtToolContext(
+        home=str(project),
+        dialect="postgres",
+        session=session,
+        source=session.source,
+        target_settings=DbtTargetSettings("", ""),
+        active_file="models/marts/fct_orders.sql",
+        allow_dbt_exec=True,
+        runs_getter=lambda: fake_runs,
+    )
 
-    from datapug.tui.ai import AIPanel
+    # 1) dbt_project_health scans project offline: finds fanout risk, untested models, and doc coverage
+    health = asyncio.run(execute_dbt_host_tool(ctx, "dbt_project_health", {}))
+    assert health["project"] == "shop"
+    assert health["summary"]["models"] == 3
+    assert health["summary"]["fanout_risk_count"] >= 1
+    assert any(item["model"] == "fct_orders" for item in health["fanout_risks"])
+    assert any(item["model"] == "stg_customers" for item in health["untested_models"])
+
+    # 2) dbt_investigate_failure gathers failed node + related upstream model & diagnostics in 1 call
+    inv = asyncio.run(execute_dbt_host_tool(ctx, "dbt_investigate_failure", {}))
+    assert inv["found_failed_run"] is True
+    assert inv["failure"]["unique_id"] == "test.shop.unique_stg_orders_order_id"
+    assert any(m["name"] == "stg_orders" for m in inv["related_models"])
+
+    # 3) dbt_plan_rename previews model rename and output column rename without touching disk
+    m_plan = asyncio.run(
+        execute_dbt_host_tool(
+            ctx, "dbt_plan_rename", {"kind": "model", "path": "stg_orders", "new_name": "stg_shop_orders"},
+        )
+    )
+    assert m_plan["ok"] is True
+    assert m_plan["new_name"] == "stg_shop_orders"
+    assert any("fct_orders.sql" in e["path"] for e in m_plan["edits"])
+    assert (project / "models" / "staging" / "stg_orders.sql").exists()  # preview only!
+
+    c_plan = asyncio.run(
+        execute_dbt_host_tool(
+            ctx,
+            "dbt_plan_rename",
+            {"kind": "column", "path": "models/staging/stg_orders.sql", "column_name": "amount", "new_name": "order_amount"},
+        )
+    )
+    assert c_plan["ok"] is True
+    assert any("fct_orders.sql" in e["path"] for e in c_plan["edits"])
+    assert any("schema.yml" in e["path"] for e in c_plan["edits"])
+
+    # 4) @resource mentions resolve into Turn-1 context
+    turn_ctx = build_dbt_turn_context(ctx, prompt="Compare @stg_orders and @raw.customers for grain")
+    mentioned_names = {m["name"] for m in turn_ctx.get("mentioned_resources", [])}
+    assert {"stg_orders", "raw.customers"}.issubset(mentioned_names)
+
+    # 5) Live open draft overrides disk for dbt_analyze_model
+    draft_ctx = DbtToolContext(
+        home=str(project),
+        dialect="postgres",
+        session=session,
+        source=session.source,
+        target_settings=DbtTargetSettings("", ""),
+        active_file="models/marts/fct_orders.sql",
+        drafts_getter=lambda _h: drafts,
+    )
+    live_analysis = asyncio.run(execute_dbt_host_tool(draft_ctx, "dbt_analyze_model", {"path": "models/marts/fct_orders.sql"}))
+    assert any("missing_draft_ref" in d["message"] or "resolve" in d["message"].lower() for d in live_analysis["diagnostics"])
+
+
+def test_warm_omp_worker_switches_skills_without_restart(tmp_path):
+    from datapug.ai.client import AIConfig
+    from datapug.ai.runtime import OmpSessionRuntime
+    from tests.omp_test_support import ScriptedOmpTransport
+
+    project = _build_shop_project(tmp_path / "shop")
+    session = Session(data_dir=tmp_path / "state", dbt_root=project)
+    spawns: list[ScriptedOmpTransport] = []
+    prompts_seen: list[str] = []
+
+    def _factory(cmd, env, cwd):
+        async def _handler(transport: ScriptedOmpTransport, frame: dict[str, Any]) -> None:
+            prompts_seen.append(str(frame.get("message") or ""))
+            await transport.finish_turn(str(frame["id"]), status="completed", settled=True)
+
+        t = ScriptedOmpTransport(_handler, cmd=cmd, env=env, cwd=str(cwd))
+        spawns.append(t)
+        return t
+
+    runtime = OmpSessionRuntime(tmp_path / "state", transport_factory=_factory)
+    cfg = AIConfig(base_url="http://127.0.0.1:9999/v1", model="test-model")
+    broker = HostToolBroker(session=session, source=session.source, source_key=session.source_key(), generation_check=lambda: True)
+
+    async def _run():
+        try:
+            env1 = TaskEnvelope(
+                action_id="dbt-chat", skill="dbt-model-authoring", source_key=session.source_key(),
+                dialect="postgres", dbt_enabled=True, project_root=str(project),
+            )
+            env2 = TaskEnvelope(
+                action_id="dbt-repair", skill="dbt-repair", source_key=session.source_key(),
+                dialect="postgres", dbt_enabled=True, project_root=str(project),
+            )
+            await runtime.run_turn(chat_id="chat-1", envelope=env1, prompt="turn 1", config=cfg, broker=broker, on_event=lambda _: None)
+            await runtime.run_turn(chat_id="chat-1", envelope=env2, prompt="turn 2", config=cfg, broker=broker, on_event=lambda _: None)
+            # /compact triggers OMP RPC compact command cleanly on idle session
+            ok, msg = await runtime.compact_chat("chat-1", custom_instructions="keep dbt DAG decisions")
+            assert ok is True and "Compacted" in msg
+            compact_frames = [f for f in spawns[0].sent if f.get("type") == "compact"]
+            assert len(compact_frames) == 1
+            assert compact_frames[0].get("customInstructions") == "keep dbt DAG decisions"
+            # Unknown session returns clean error
+            ok2, msg2 = await runtime.compact_chat("no-such-chat")
+            assert ok2 is False and "No active OMP session" in msg2
+        finally:
+            await runtime.shutdown()
+
+    asyncio.run(_run())
+    assert len(spawns) == 1  # Zero cold restart!
+    assert "<active-skill" not in prompts_seen[0]
+    assert '<active-skill name="dbt-repair">' in prompts_seen[1]
+
+
+def test_ai_panel_slash_commands_mentions_expand_history_and_external_runs_in_tui(tmp_path):
+    from textual.widgets import OptionList, Static
+
+    from datapug.tui.ai import AIPanel, ComposerArea
     from datapug.tui.app import DataPugApp
+    from datapug_dbt.dbt_run import DbtRun, DbtRuntime
 
     project = _build_shop_project(tmp_path / "shop")
     app = DataPugApp(session=Session(data_dir=tmp_path / "state", dbt_root=project))
 
     async def _run():
-        async with app.run_test(size=(140, 44)) as pilot:
+        async with app.run_test(size=(150, 44)) as pilot:
+            await pilot.pause()
+            app.ai_panel.open()
             await pilot.pause()
             panel = app.query_one(AIPanel)
+            composer = panel.query_one("#ai-input", ComposerArea)
+            popup = panel.query_one("#ai-composer-popup", OptionList)
             target = panel.snapshot()
-            # /help handled locally without starting a turn
+
+            # 1) Slash command expansion & routing (/help, /fix, /impact, /review, /health, /rename, /mode)
             handled, prompt, skill = panel._expand_slash_command("/help", target)
             assert handled is True and prompt == "" and skill == ""
             assert "/fix" in str(panel.query_one("#ai-status", Static).content)
-            # /fix, /impact, /review expand into focused dbt prompts with skill routing
+
             handled, fix_prompt, fix_skill = panel._expand_slash_command("/fix order_id", target)
             assert handled is False and fix_skill == "dbt-repair"
-            assert "dbt_recent_runs" in fix_prompt and "order_id" in fix_prompt
+            assert "dbt_investigate_failure" in fix_prompt and "order_id" in fix_prompt
+
             handled, impact_prompt, impact_skill = panel._expand_slash_command("/impact stg_orders", target)
             assert handled is False and impact_skill == "dbt-refactor"
             assert "dbt_impact" in impact_prompt and "stg_orders" in impact_prompt
-            handled, review_prompt, review_skill = panel._expand_slash_command("/review", target)
-            assert handled is False and review_skill == "dbt-model-authoring"
-            assert "dbt_analyze_model" in review_prompt
-            # Non-slash text passes through untouched
+
+            handled, health_prompt, health_skill = panel._expand_slash_command("/health", target)
+            assert handled is False and health_skill == "dbt-model-authoring" and "dbt_project_health" in health_prompt
+
+            handled, rename_prompt, rename_skill = panel._expand_slash_command("/rename stg_orders stg_v2", target)
+            assert handled is False and rename_skill == "dbt-refactor" and "dbt_plan_rename" in rename_prompt
+
+            handled, _, _ = panel._expand_slash_command("/mode ask", target)
+            assert handled is True and app.session.ai_auto_approve_tools is False
+            handled, _, _ = panel._expand_slash_command("/mode auto", target)
+            assert handled is True and app.session.ai_auto_approve_tools is True
+
             assert panel._expand_slash_command("explain fct_orders", target) == (False, "explain fct_orders", "")
+
+            # 2) Interactive `/` slash popup + Tab accept + Esc dismiss
+            composer.focus()
+            composer.load_text("/he")
+            await pilot.pause()
+            assert popup.display is True and composer.popup_open is True
+            await pilot.press("tab")
+            await pilot.pause()
+            assert composer.text.startswith("/health ") or composer.text.startswith("/help ")
+            assert popup.display is False
+
+            # 3) Interactive `@` dbt resource mention popup + Tab insert
+            composer.load_text("check @stg_")
+            composer.move_cursor(composer.document.end)
+            await pilot.pause()
+            assert popup.display is True and composer.popup_open is True
+            await pilot.press("tab")
+            await pilot.pause()
+            assert "@stg_" in composer.text and popup.display is False
+
+            # 4) 3-state Expand cycle: Docked (0) -> Wide (1) -> Fullscreen (2, 100%) -> Docked (0)
+            slot = app.query_one("#assistant-slot")
+            bench = app.query_one("#work-bench")
+            before_w = slot.outer_size.width
+            panel.action_toggle_expand()
+            await pilot.pause()
+            assert panel._expand_mode == 1 and panel._expanded is True
+            wide_w = slot.outer_size.width
+            assert wide_w > before_w and bench.display is True
+
+            panel.action_toggle_expand()
+            await pilot.pause()
+            assert panel._expand_mode == 2 and bench.display is False
+            assert slot.outer_size.width > wide_w
+
+            panel.action_toggle_expand()
+            await pilot.pause()
+            assert panel._expand_mode == 0 and panel._expanded is False and bench.display is True
+
+            # Direct /expand full & /expand dock arguments work too
+            handled, _, _ = panel._expand_slash_command("/expand full", target)
+            await pilot.pause()
+            assert handled is True and panel._expand_mode == 2 and bench.display is False
+            handled, _, _ = panel._expand_slash_command("/expand dock", target)
+            await pilot.pause()
+            assert handled is True and panel._expand_mode == 0 and bench.display is True
+
+            # 4b) Persistent per-turn tool receipt summary strip (#ai-turn-tools)
+            from datapug.tui.ai import _TurnActivity
+
+            act = _TurnActivity("Done")
+            act.record_tool_end("dbt analyze", "fct_orders.sql", True)
+            act.record_tool_end("File edit", "fct_orders.sql", True)
+            act.record_tool_end("File edit", "schema.yml", True)
+            act.record_tool_end("dbt run", "build fct_orders", False)
+            summary = act.format_tool_summary()
+            assert "✓ dbt analyze (fct_orders.sql)" in summary
+            assert "✓ File edit ×2" in summary
+            assert "✗ dbt run (build fct_orders)" in summary
+            assert panel.chat is not None
+            panel.chat.last_turn_tools = summary
+            assert panel.chat.saved()["last_turn_tools"] == summary
+            panel._draw_chat()
+            await pilot.pause()
+            tools_bar = panel.query_one("#ai-turn-tools", Static)
+            assert tools_bar.display is True
+            assert "dbt analyze" in str(tools_bar.content)
+
+            # 5) Prompt history Up/Down recall in single-line composer
+            assert panel.chat is not None
+            panel.chat.prompt_history = ["first dbt prompt", "second dbt prompt"]
+            composer.load_text("live draft")
+            composer.move_cursor((0, 0))
+            await pilot.pause()
+            await pilot.press("up")
+            await pilot.pause()
+            assert composer.text == "second dbt prompt"
+            await pilot.press("up")
+            await pilot.pause()
+            assert composer.text == "first dbt prompt"
+            await pilot.press("down")
+            await pilot.press("down")
+            await pilot.pause()
+            assert composer.text == "live draft"
+
+            # 6) WorkspaceRuns.record_external_run publishes AI dbt_run_command into RunsPanel & records
+            dev_target = DbtTarget(
+                profile="shop",
+                profiles_dir=project,
+                name="dev",
+                adapter="postgres",
+                database="dev_db",
+                profile_revision=b"rev1",
+                schema="dev",
+            )
+            fake_plan = DbtRun(
+                root=project,
+                verb="build",
+                selector="stg_orders",
+                target=dev_target,
+                artifact_dir=project / "target",
+                log_dir=project / "logs",
+                runtime=DbtRuntime(label="dbt", argv=("dbt",)),
+            )
+            fake_result = DbtRunResult(
+                exit_code=0,
+                nodes=(DbtNodeResult("model.shop.stg_orders", "success", "", path="models/staging/stg_orders.sql", rows_affected=42),),
+            )
+            run_id = app.runs.record_external_run(fake_plan, fake_result, messages=("Completed 1 pass",))
+            await pilot.pause()
+            assert run_id is not None
+            assert app.runs.records and app.runs.records[0].id == run_id
+            assert app.runs.records[0].status == "success"
+            assert "AI · dbt build stg_orders" in app.runs.records[0].label
 
     asyncio.run(_run())

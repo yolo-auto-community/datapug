@@ -16,7 +16,7 @@ New to DataPug? [Install it](docs/install.md) and [open setup](#first-run-setup)
 - <a name="explorer-actions"></a><a name="rename-a-model-or-output-column"></a>[Edit files, search & replace, manage exposures, and sync with Git](docs/dbt-files.md), or [check files with your team's SQL tools](docs/dbt-projects.md#run-project-sql-tools).
 - <a name="sql--dbt-switch"></a><a name="compile-and-preview-with-dbt"></a>[Switch between SQL and dbt](docs/dbt-runs.md#switch-between-sql-and-dbt) or [compile and preview one model](docs/dbt-runs.md#compile-and-preview-a-model).
 - <a name="run-a-model-with-dbt"></a><a name="project-variables-and-per-run-overrides"></a>[Run a model, build, or test](docs/dbt-runs.md#run-a-model-with-dbt) or [set variables for one run](docs/dbt-runs.md#set-project-variables-or-override-one-run).
-- [Build or update several models with one AI request](docs/ai.md#ask-about-a-page-dbt-project-or-local-function), review their SQL/YAML together, then authorize scoped dbt verification.
+- [Build, audit, refactor, or repair dbt models with AI](docs/ai.md#chat-workflow-slash-commands--mentions) using `/` slash commands, `@model` mentions, ShadowGit **Keep all** / **Revert turn**, and one-click **Build affected**.
 
 ## Write and run SQL
 

@@ -1050,7 +1050,12 @@ def _workspace_document(value: object) -> dict:
         }
         if isinstance(chat, dict):
             chat.setdefault("closed", False)
-            for opt_text, limit in (("omp_session_id", 128), ("provider_override", 128), ("model_override", 256)):
+            for opt_text, limit in (
+                ("omp_session_id", 128),
+                ("provider_override", 128),
+                ("model_override", 256),
+                ("last_turn_tools", 512),
+            ):
                 if opt_text in chat:
                     chat_fields.add(opt_text)
                     val = chat[opt_text]

@@ -25,8 +25,13 @@ class WorkspaceLayout:
         self._drawer = False
         self._output = False
         self._editor_only = False
+        self._ai_fullscreen = False
         self._source = ""
         self._drawer_focus: Widget | None = None
+
+    def set_ai_fullscreen(self, enabled: bool) -> None:
+        self._ai_fullscreen = bool(enabled)
+        self.apply()
 
     @property
     def compact(self) -> bool:
@@ -40,6 +45,7 @@ class WorkspaceLayout:
         if self._source != app._workspace_key:
             self._source = app._workspace_key
             self._drawer = self._output = self._editor_only = False
+            self._ai_fullscreen = False
             self._drawer_focus = None
         explorer = app.query_one("#explorer-slot")
         editor = app.query_one("#editor-slot")
@@ -69,13 +75,24 @@ class WorkspaceLayout:
         slot = app.query_one("#assistant-slot", AssistantSlot)
         sidebar = slot.auxiliary or (slot.view == "conversations"
                                      and (app.ai_panel.display or app.session.pane_visibility["ai"]))
+        ai_full = bool(
+            self._ai_fullscreen
+            and not compact
+            and slot.view == "conversations"
+            and app.ai_panel.display
+        )
+        if self._ai_fullscreen and not ai_full:
+            self._ai_fullscreen = False
+            slot.styles.width = None
         slot.display = sidebar and not (compact and self._drawer)
         app.query_one("#show-sidebar").display = not slot.display
-        app.query_one("#ai-splitter").display = sidebar and not compact
-        explorer.display = self._drawer if compact else app.session.pane_visibility["schema"]
-        app.query_one("#show-explorer").display = not explorer.display
-        app.query_one("#explorer-splitter").display = explorer.display and not compact
-        app.query_one("#work-bench").display = not compact or not (self._drawer or sidebar)
+        app.query_one("#ai-splitter").display = sidebar and not compact and not ai_full
+        explorer.display = False if ai_full else (self._drawer if compact else app.session.pane_visibility["schema"])
+        app.query_one("#show-explorer").display = not explorer.display and not ai_full
+        app.query_one("#explorer-splitter").display = explorer.display and not compact and not ai_full
+        app.query_one("#work-bench").display = False if ai_full else (not compact or not (self._drawer or sidebar))
+        if ai_full:
+            slot.styles.width = "1fr"
         app.query_one("#compact-dbt-target").display = bool(
             (compact and (self._drawer or sidebar or self._output) or not app.query_one("#run-tools").display)
             and not app.function_mode and app.session.dbt_enabled and app.session.dbt_project_dir)

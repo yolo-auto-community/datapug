@@ -81,8 +81,9 @@ Fold arrows beside line numbers also toggle sections. Folding changes only the v
 
 | Keys | Action |
 | --- | --- |
+| **Ctrl+P** | Open the centered Command Palette to search workspace commands and settings. |
 | **Ctrl+O** / **Ctrl+,** | Add PostgreSQL, Cloudflare D1 or local Parquet / open Settings. |
-| **Ctrl+J** | Open [Conversations](ai.md#manage-conversations). **Ctrl+N** there starts a conversation; return to the editor first for a new query. |
+| **Ctrl+J** / **Alt+Z** | Open [Conversations](ai.md#manage-conversations) / cycle AI focus width (**Docked → Wide → Fullscreen**). In chat, type **`/`** for dbt slash commands (`/fix`, `/test`, `/impact`, `/review`, `/health`, `/rename`, `/compact`), **`@`** to mention dbt models/sources/macros, **↑/↓** for prompt history, and **Ctrl+N** for a new conversation. |
 | **Alt+3** | Open [Runs](dbt-runs.md#read-a-run-report). Switching between Runs and Conversations keeps live output and chat drafts. |
 | **Esc** in Explorer or chat | Hide that pane and return to the query editor without losing the caret or chat draft. |
 | **Ctrl+R** in a function | Save and run the function preview. |
